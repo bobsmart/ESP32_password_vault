@@ -1,0 +1,34 @@
+#pragma once
+
+#include <lvgl.h>
+#include <stdint.h>
+#include <stdbool.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Initialize the Video Player UI
+void ui_init(void);
+
+// UI Update Helpers
+void ui_set_playback_state(bool is_playing);
+void ui_set_progress(uint32_t current_sec, uint32_t total_sec);
+void ui_set_title(const char* title);
+void ui_set_status(const char* status);
+void ui_set_volume(uint8_t vol_percent);
+
+// User Interaction Callbacks (can be hooked by media player engine)
+typedef void (*ui_play_pause_cb_t)(bool play);
+typedef void (*ui_seek_cb_t)(uint32_t target_sec);
+typedef void (*ui_volume_cb_t)(uint8_t volume);
+typedef void (*ui_file_open_cb_t)(void);
+
+void ui_register_callbacks(ui_play_pause_cb_t play_cb,
+                           ui_seek_cb_t seek_cb,
+                           ui_volume_cb_t vol_cb,
+                           ui_file_open_cb_t file_cb);
+
+#ifdef __cplusplus
+}
+#endif
