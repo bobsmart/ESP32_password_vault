@@ -157,10 +157,12 @@ void setup() {
     // 7. Initialize I2S Audio Pipeline & ES8311 Codec
     if (audio_pipeline_init(44100)) {
         Serial.println("[AUDIO] Pipeline active: ES8311 codec + FM8002E amplifier unmuted!");
-        // Play welcome chime (D5 then A5)
-        audio_pipeline_play_tone(587, 80);
-        delay(30);
-        audio_pipeline_play_tone(880, 120);
+        // Play melodic welcome chime (C5 -> E5 -> G5)
+        audio_pipeline_play_tone(523, 140);
+        delay(20);
+        audio_pipeline_play_tone(659, 140);
+        delay(20);
+        audio_pipeline_play_tone(784, 220);
     } else {
         Serial.println("[AUDIO] ERROR: Failed to initialize audio pipeline!");
     }

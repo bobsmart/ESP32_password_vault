@@ -34,9 +34,9 @@
 #define AUDIO_I2C_FREQ  400000   // 400 kHz Fast I2C
 #define AUDIO_PIN_MCLK  4        // I2S Master Clock
 #define AUDIO_PIN_BCLK  5        // I2S Bit Clock
-#define AUDIO_PIN_DOUT  6        // I2S Data Out (DAC / Speaker)
+#define AUDIO_PIN_DOUT  8        // I2S Data Out (DAC / Speaker - routed to GPIO8 on PCB)
 #define AUDIO_PIN_WS    7        // I2S Word Select (LRCK)
-#define AUDIO_PIN_DIN   8        // I2S Data In (Microphone)
+#define AUDIO_PIN_DIN   6        // I2S Data In (Microphone - routed to GPIO6 on PCB)
 #define AUDIO_PIN_AMP   1        // FM8002E Enable (Active LOW, pull LOW to unmute)
 
 // --- MicroSD Storage (SDIO 4-Bit Mode) ---

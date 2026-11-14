@@ -61,13 +61,16 @@ static bool es8311_codec_init(void) {
 
     // 2. Clock configuration
     es8311_write_reg(0x01, 0x3F); // Enable all internal clocks
-    es8311_write_reg(0x02, 0x00); // Clock pre-divider
+    es8311_write_reg(0x02, 0x08); // Clock pre-divider
     es8311_write_reg(0x03, 0x10); // Normal DAC clock
     es8311_write_reg(0x04, 0x10); // Normal ADC clock
     es8311_write_reg(0x05, 0x00); // ADC clock div
-    es8311_write_reg(0x06, 0x00); // DAC clock div
+    es8311_write_reg(0x06, 0x03); // DAC clock div
     es8311_write_reg(0x07, 0x00); // LRCK divider high
     es8311_write_reg(0x08, 0xFF); // LRCK divider low
+
+    uint8_t v0 = es8311_read_reg(0x00);
+    es8311_write_reg(0x00, v0 & 0xBF);
 
     // 3. Audio format (Standard Philips I2S, 16-bit)
     es8311_write_reg(0x09, 0x0C); // SDP In: 16-bit I2S
@@ -76,16 +79,16 @@ static bool es8311_codec_init(void) {
     // 4. Analog & Power Management
     es8311_write_reg(0x0D, 0x01); // Power up analog bias
     es8311_write_reg(0x0E, 0x02); // Enable VMID
-    es8311_write_reg(0x10, 0x1F); // Power up VREF
-    es8311_write_reg(0x11, 0x7F); // Power up internal circuits
     es8311_write_reg(0x12, 0x00); // Power on DAC core (PDN_DAC = 0, reference enabled)
     es8311_write_reg(0x13, 0x10); // Enable output driver (HPSW = 1)
+    es8311_write_reg(0x1C, 0x6A); // Charge pump / power config
+    es8311_write_reg(0x37, 0x08); // Bypass equalizer
+    es8311_write_reg(0x17, 0xA8); // Bias current
     es8311_write_reg(0x14, 0x1A); // Output driver bias voltage
 
-    // 5. DAC Configuration
+    // 5. DAC Configuration (Full scale initial volume)
     es8311_write_reg(0x31, 0x00); // Unmute DAC
-    es8311_write_reg(0x32, 0xBF); // Initial volume: 0dB (0xBF = unity gain)
-    es8311_write_reg(0x37, 0x08); // Bypass equalizer
+    es8311_write_reg(0x32, 0xFF); // 0xFF = Max volume
 
     ESP_LOGI(TAG, "ES8311 codec initialized successfully.");
     return true;
@@ -168,9 +171,8 @@ void audio_pipeline_set_volume(uint8_t volume_pct) {
     if (volume_pct > 100) volume_pct = 100;
     s_current_volume = volume_pct;
 
-    // ES8311 Reg 0x32 ranges from 0x00 (-95.5dB mute) to 0xBF (0.0dB Unity Gain)
-    // 0xBF = 191 in decimal
-    uint8_t reg_val = (uint8_t)((volume_pct * 191) / 100);
+    // ES8311 Reg 0x32 volume: 0..255 (0 = -95.5dB, 255 = +32dB boost)
+    uint8_t reg_val = (uint8_t)((volume_pct * 255) / 100);
     es8311_write_reg(0x32, reg_val);
 }
 
@@ -209,7 +211,7 @@ void audio_pipeline_play_tone(uint32_t freq_hz, uint32_t duration_ms) {
     while (samples_played < num_samples) {
         size_t chunk = (num_samples - samples_played > buf_samples) ? buf_samples : (num_samples - samples_played);
         for (size_t i = 0; i < chunk; i++) {
-            int16_t sample = (int16_t)(sin(phase) * 16000.0); // -16000 to +16000 amplitude
+            int16_t sample = (int16_t)(sin(phase) * 24000.0); // -24000 to +24000 audible amplitude
             buffer[i * 2]     = sample; // Left
             buffer[i * 2 + 1] = sample; // Right
             phase += phase_inc;

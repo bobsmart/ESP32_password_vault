@@ -31,9 +31,9 @@ High-performance Motion JPEG & AVI video player firmware for the ESP32-S3 (ES3C4
 | **Audio Subsystem** | I2C SDA / SCL | IO16 / IO15 | ES8311 Control (0x18) |
 | | MCLK | IO4 | I2S Master Clock (256 * fs) |
 | | BCLK | IO5 | I2S Bit Clock |
-| | DOUT | IO6 | I2S Data Out (DAC / Speaker) |
+| | DOUT | IO8 | I2S Data Out (DAC / Speaker - *Note: LCDWiki table swapped IO6/IO8*) |
 | | WS / LRCK | IO7 | I2S Word Select |
-| | DIN | IO8 | I2S Data In (Microphone) |
+| | DIN | IO6 | I2S Data In (Microphone) |
 | | AMP_EN | IO1 | FM8002E Amp Enable (**Active LOW**) |
 | **MicroSD (SDIO 4-Bit)**| CLK | IO38 | SDIO Clock |
 | | CMD | IO40 | SDIO Command |
