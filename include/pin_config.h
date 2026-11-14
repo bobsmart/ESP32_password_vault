@@ -31,6 +31,7 @@
 #define AUDIO_I2C_SDA   16
 #define AUDIO_I2C_SCL   15
 #define AUDIO_I2C_ADDR  0x18     // ES8311 7-bit address
+#define AUDIO_I2C_FREQ  400000   // 400 kHz Fast I2C
 #define AUDIO_PIN_MCLK  4        // I2S Master Clock
 #define AUDIO_PIN_BCLK  5        // I2S Bit Clock
 #define AUDIO_PIN_DOUT  6        // I2S Data Out (DAC / Speaker)

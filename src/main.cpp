@@ -4,6 +4,7 @@
 #include "LGFX_ESP32S3_ST7796.hpp"
 #include <lvgl.h>
 #include "ui/ui_player.h"
+#include "audio_pipeline.h"
 
 // Display driver instance
 static LGFX_ESP32S3_ST7796 tft;
@@ -45,6 +46,8 @@ static void my_touch_read(lv_indev_drv_t* indev_drv, lv_indev_data_t* data) {
 // Media player dummy callbacks for initial verification
 static void on_play_pause(bool play) {
     Serial.printf("[UI] Play/Pause clicked: %s\n", play ? "PLAY" : "PAUSE");
+    // Play a gentle beep on user touch to verify audio path
+    audio_pipeline_play_tone(play ? 880 : 440, 80);
 }
 
 static void on_seek(uint32_t target_sec) {
@@ -53,6 +56,7 @@ static void on_seek(uint32_t target_sec) {
 
 static void on_volume(uint8_t vol) {
     Serial.printf("[UI] Volume changed to %u%%\n", vol);
+    audio_pipeline_set_volume(vol);
 }
 
 static void on_file_open(void) {
@@ -129,6 +133,17 @@ void setup() {
     ui_set_status(LV_SYMBOL_SD_CARD " SD Ready");
 
     Serial.println("[UI] Video player interface ready!");
+
+    // 6. Initialize I2S Audio Pipeline & ES8311 Codec
+    if (audio_pipeline_init(44100)) {
+        Serial.println("[AUDIO] Pipeline active: ES8311 codec + FM8002E amplifier unmuted!");
+        // Play welcome chime (D5 then A5)
+        audio_pipeline_play_tone(587, 80);
+        delay(30);
+        audio_pipeline_play_tone(880, 120);
+    } else {
+        Serial.println("[AUDIO] ERROR: Failed to initialize audio pipeline!");
+    }
 }
 
 void loop() {
