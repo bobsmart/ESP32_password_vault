@@ -5,9 +5,16 @@
 #include <lvgl.h>
 #include "ui/ui_player.h"
 #include "audio_pipeline.h"
+#include "display_instance.h"
+#include "sd_card_manager.h"
+#include "video_decoder.h"
 
 // Display driver instance
 static LGFX_ESP32S3_ST7796 tft;
+
+LGFX_ESP32S3_ST7796& get_display(void) {
+    return tft;
+}
 
 // LVGL buffer configuration
 // 480x40 pixels for double buffering in internal SRAM for maximum DMA speed
@@ -43,15 +50,16 @@ static void my_touch_read(lv_indev_drv_t* indev_drv, lv_indev_data_t* data) {
     }
 }
 
-// Media player dummy callbacks for initial verification
+// Media player callbacks connected to the video decoder & audio engine
 static void on_play_pause(bool play) {
-    Serial.printf("[UI] Play/Pause clicked: %s\n", play ? "PLAY" : "PAUSE");
-    // Play a gentle beep on user touch to verify audio path
-    audio_pipeline_play_tone(play ? 880 : 440, 80);
+    Serial.printf("[UI] Play/Pause requested: %s\n", play ? "PLAY" : "PAUSE");
+    audio_pipeline_play_tone(play ? 880 : 440, 60);
+    video_player_toggle_play_pause();
 }
 
 static void on_seek(uint32_t target_sec) {
     Serial.printf("[UI] Seek requested to %u seconds\n", (unsigned)target_sec);
+    video_player_seek(target_sec);
 }
 
 static void on_volume(uint8_t vol) {
@@ -61,6 +69,13 @@ static void on_volume(uint8_t vol) {
 
 static void on_file_open(void) {
     Serial.println("[UI] File browser opened");
+}
+
+static void on_file_selected(const char* full_path, const char* filename) {
+    Serial.printf("[UI] Selected media file: %s (%s)\n", filename, full_path);
+    if (video_player_open(full_path)) {
+        video_player_play();
+    }
 }
 
 void setup() {
@@ -128,13 +143,18 @@ void setup() {
     // 5. Construct Video Player UI
     ui_init();
     ui_register_callbacks(on_play_pause, on_seek, on_volume, on_file_open);
-    ui_set_title("Demo_Video.mjpeg");
-    ui_set_progress(15, 180); // 00:15 / 03:00 demo progress
-    ui_set_status(LV_SYMBOL_SD_CARD " SD Ready");
+    ui_set_file_select_callback(on_file_selected);
+    ui_set_title("No Video Selected");
+    ui_set_progress(0, 0);
 
-    Serial.println("[UI] Video player interface ready!");
+    // 6. Initialize MicroSD Storage (4-bit SDIO Mode)
+    if (sd_card_init()) {
+        ui_set_status(LV_SYMBOL_SD_CARD " SD Ready");
+    } else {
+        ui_set_status(LV_SYMBOL_WARNING " No SD");
+    }
 
-    // 6. Initialize I2S Audio Pipeline & ES8311 Codec
+    // 7. Initialize I2S Audio Pipeline & ES8311 Codec
     if (audio_pipeline_init(44100)) {
         Serial.println("[AUDIO] Pipeline active: ES8311 codec + FM8002E amplifier unmuted!");
         // Play welcome chime (D5 then A5)
@@ -144,6 +164,23 @@ void setup() {
     } else {
         Serial.println("[AUDIO] ERROR: Failed to initialize audio pipeline!");
     }
+
+    // 8. Initialize MJPEG Video Player Engine
+    if (video_player_init()) {
+        Serial.println("[VIDEO] Engine initialized & background decoder task active!");
+
+        // Auto-load first media file if available
+        if (sd_card_is_mounted()) {
+            media_file_item_t list[1];
+            if (sd_card_scan_media_files("/sdcard", list, 1) > 0) {
+                video_player_open(list[0].full_path);
+            }
+        }
+    } else {
+        Serial.println("[VIDEO] ERROR: Failed to initialize video player engine!");
+    }
+
+    Serial.println("[UI] Video player interface ready!");
 }
 
 void loop() {

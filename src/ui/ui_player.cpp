@@ -1,5 +1,7 @@
 #include "ui/ui_player.h"
+#include "sd_card_manager.h"
 #include <stdio.h>
+#include <string.h>
 
 static lv_obj_t* s_lbl_title = NULL;
 static lv_obj_t* s_lbl_status = NULL;
@@ -9,6 +11,7 @@ static lv_obj_t* s_lbl_play_icon = NULL;
 static lv_obj_t* s_slider_progress = NULL;
 static lv_obj_t* s_lbl_time = NULL;
 static lv_obj_t* s_slider_volume = NULL;
+static lv_obj_t* s_file_browser_modal = NULL;
 
 static bool s_is_playing = false;
 static uint32_t s_total_duration = 0;
@@ -17,6 +20,7 @@ static ui_play_pause_cb_t s_play_pause_cb = NULL;
 static ui_seek_cb_t s_seek_cb = NULL;
 static ui_volume_cb_t s_volume_cb = NULL;
 static ui_file_open_cb_t s_file_open_cb = NULL;
+static ui_file_select_cb_t s_file_select_cb = NULL;
 
 static void btn_play_event_cb(lv_event_t* e) {
     lv_event_code_t code = lv_event_get_code(e);
@@ -55,7 +59,111 @@ static void btn_files_event_cb(lv_event_t* e) {
         if (s_file_open_cb) {
             s_file_open_cb();
         }
+        ui_open_file_browser();
     }
+}
+
+static void modal_close_event_cb(lv_event_t* e) {
+    if (lv_event_get_code(e) == LV_EVENT_CLICKED) {
+        ui_close_file_browser();
+    }
+}
+
+static void file_item_clicked_cb(lv_event_t* e) {
+    if (lv_event_get_code(e) == LV_EVENT_CLICKED) {
+        const char* path = (const char*)lv_event_get_user_data(e);
+        if (path && s_file_select_cb) {
+            const char* leaf = strrchr(path, '/');
+            s_file_select_cb(path, leaf ? leaf + 1 : path);
+        }
+        ui_close_file_browser();
+    }
+}
+
+void ui_close_file_browser(void) {
+    if (s_file_browser_modal) {
+        lv_obj_del(s_file_browser_modal);
+        s_file_browser_modal = NULL;
+    }
+}
+
+void ui_open_file_browser(void) {
+    if (s_file_browser_modal) {
+        ui_close_file_browser();
+        return;
+    }
+
+    lv_obj_t* scr = lv_scr_act();
+
+    // Modal background overlay
+    s_file_browser_modal = lv_obj_create(scr);
+    lv_obj_set_size(s_file_browser_modal, LV_PCT(88), LV_PCT(84));
+    lv_obj_center(s_file_browser_modal);
+    lv_obj_set_style_bg_color(s_file_browser_modal, lv_color_hex(0x1A1A1A), LV_PART_MAIN);
+    lv_obj_set_style_border_color(s_file_browser_modal, lv_color_hex(0x00E5FF), LV_PART_MAIN);
+    lv_obj_set_style_border_width(s_file_browser_modal, 2, LV_PART_MAIN);
+    lv_obj_set_style_radius(s_file_browser_modal, 12, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(s_file_browser_modal, 8, LV_PART_MAIN);
+
+    // Modal Header
+    lv_obj_t* header = lv_obj_create(s_file_browser_modal);
+    lv_obj_set_size(header, LV_PCT(100), 34);
+    lv_obj_align(header, LV_ALIGN_TOP_MID, 0, 0);
+    lv_obj_set_style_bg_color(header, lv_color_hex(0x252525), LV_PART_MAIN);
+    lv_obj_set_style_pad_all(header, 4, LV_PART_MAIN);
+    lv_obj_clear_flag(header, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t* lbl_title = lv_label_create(header);
+    lv_label_set_text(lbl_title, LV_SYMBOL_SD_CARD " MicroSD Media Files");
+    lv_obj_set_style_text_color(lbl_title, lv_color_hex(0x00E5FF), LV_PART_MAIN);
+    lv_obj_align(lbl_title, LV_ALIGN_LEFT_MID, 6, 0);
+
+    lv_obj_t* btn_close = lv_btn_create(header);
+    lv_obj_set_size(btn_close, 26, 26);
+    lv_obj_align(btn_close, LV_ALIGN_RIGHT_MID, 0, 0);
+    lv_obj_set_style_bg_color(btn_close, lv_color_hex(0xEE3333), LV_PART_MAIN);
+    lv_obj_set_style_radius(btn_close, 13, LV_PART_MAIN);
+    lv_obj_add_event_cb(btn_close, modal_close_event_cb, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t* lbl_close = lv_label_create(btn_close);
+    lv_label_set_text(lbl_close, LV_SYMBOL_CLOSE);
+    lv_obj_center(lbl_close);
+
+    // File List Container
+    lv_obj_t* list = lv_list_create(s_file_browser_modal);
+    lv_obj_set_size(list, LV_PCT(100), LV_PCT(80));
+    lv_obj_align(list, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_obj_set_style_bg_color(list, lv_color_hex(0x161616), LV_PART_MAIN);
+    lv_obj_set_style_border_width(list, 0, LV_PART_MAIN);
+
+    if (!sd_card_is_mounted()) {
+        lv_obj_t* btn = lv_list_add_btn(list, LV_SYMBOL_WARNING, " MicroSD card not mounted");
+        lv_obj_set_style_text_color(btn, lv_color_hex(0xFFAA00), LV_PART_MAIN);
+        return;
+    }
+
+    media_file_item_t files[MAX_MEDIA_FILES];
+    int count = sd_card_scan_media_files("/sdcard", files, MAX_MEDIA_FILES);
+
+    if (count == 0) {
+        lv_obj_t* btn = lv_list_add_btn(list, LV_SYMBOL_FILE, " No .mjpeg / .avi files found");
+        lv_obj_set_style_text_color(btn, lv_color_hex(0x888888), LV_PART_MAIN);
+    } else {
+        for (int i = 0; i < count; i++) {
+            char desc[128];
+            snprintf(desc, sizeof(desc), " %s (%u KB)", files[i].filename, (unsigned)(files[i].size_bytes / 1024));
+            lv_obj_t* btn = lv_list_add_btn(list, LV_SYMBOL_VIDEO, desc);
+            // Store static copy of full path as user data
+            static char s_path_store[MAX_MEDIA_FILES][80];
+            strncpy(s_path_store[i], files[i].full_path, sizeof(s_path_store[i]) - 1);
+            s_path_store[i][sizeof(s_path_store[i]) - 1] = '\0';
+            lv_obj_add_event_cb(btn, file_item_clicked_cb, LV_EVENT_CLICKED, (void*)s_path_store[i]);
+        }
+    }
+}
+
+void ui_set_file_select_callback(ui_file_select_cb_t select_cb) {
+    s_file_select_cb = select_cb;
 }
 
 void ui_init(void) {
