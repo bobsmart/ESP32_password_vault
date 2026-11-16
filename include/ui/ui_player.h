@@ -36,6 +36,12 @@ void ui_set_file_select_callback(ui_file_select_cb_t select_cb);
 void ui_open_file_browser(void);
 void ui_close_file_browser(void);
 
+// Rebuild the inline file list shown in the main video viewport
+void ui_refresh_file_list(void);
+
+// Show/hide the inline list (hidden while video frames are being drawn)
+void ui_show_file_list(bool visible);
+
 #ifdef __cplusplus
 }
 #endif

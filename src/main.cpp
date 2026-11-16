@@ -55,6 +55,10 @@ static void on_play_pause(bool play) {
     Serial.printf("[UI] Play/Pause requested: %s\n", play ? "PLAY" : "PAUSE");
     audio_pipeline_play_tone(play ? 880 : 440, 60);
     video_player_toggle_play_pause();
+
+    // Hide the inline browser while frames are on screen
+    const video_player_info_t* info = video_player_get_info();
+    ui_show_file_list(!(info && info->state == VIDEO_STATE_PLAYING));
 }
 
 static void on_seek(uint32_t target_sec) {
@@ -75,6 +79,7 @@ static void on_file_selected(const char* full_path, const char* filename) {
     Serial.printf("[UI] Selected media file: %s (%s)\n", filename, full_path);
     if (video_player_open(full_path)) {
         video_player_play();
+        ui_show_file_list(false);
     }
 }
 
@@ -154,6 +159,10 @@ void setup() {
         ui_set_status(LV_SYMBOL_WARNING " No SD");
     }
 
+    // 6b. Populate the inline media browser in the main viewport
+    ui_refresh_file_list();
+    ui_show_file_list(true);
+
     // 7. Initialize I2S Audio Pipeline & ES8311 Codec
     if (audio_pipeline_init(44100)) {
         Serial.println("[AUDIO] Pipeline active: ES8311 codec + FM8002E amplifier unmuted!");
@@ -163,17 +172,9 @@ void setup() {
         Serial.println("[AUDIO] ERROR: Failed to initialize audio pipeline!");
     }
 
-    // 8. Initialize MJPEG Video Player Engine
+    // 8. Initialize MJPEG Video Player Engine (starts idle — user picks a file from the list)
     if (video_player_init()) {
         Serial.println("[VIDEO] Engine initialized & background decoder task active!");
-
-        // Auto-load first playable media file if available
-        if (sd_card_is_mounted()) {
-            media_file_item_t first;
-            if (sd_card_scan_media_files("/", &first, 1) > 0 && !first.is_directory) {
-                video_player_open(first.full_path);
-            }
-        }
     } else {
         Serial.println("[VIDEO] ERROR: Failed to initialize video player engine!");
     }
@@ -184,5 +185,17 @@ void setup() {
 void loop() {
     lv_timer_handler();
     video_player_ui_sync();   // marshals decoder-task progress into LVGL (UI thread only)
+
+    // Keep the inline browser visible whenever we are not actively playing
+    static video_playback_state_t s_last_state = VIDEO_STATE_STOPPED;
+    const video_player_info_t* info = video_player_get_info();
+    if (info && info->state != s_last_state) {
+        s_last_state = info->state;
+        ui_show_file_list(info->state != VIDEO_STATE_PLAYING);
+        if (info->state == VIDEO_STATE_STOPPED || info->state == VIDEO_STATE_ERROR) {
+            ui_refresh_file_list();
+        }
+    }
+
     delay(5);
 }

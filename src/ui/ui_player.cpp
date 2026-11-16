@@ -12,6 +12,7 @@ static lv_obj_t* s_slider_progress = NULL;
 static lv_obj_t* s_lbl_time = NULL;
 static lv_obj_t* s_slider_volume = NULL;
 static lv_obj_t* s_file_browser_modal = NULL;
+static lv_obj_t* s_file_list = NULL;   // inline list inside the main viewport
 
 // Static (BSS) storage for the file list — deliberately NOT on the stack, because
 // the LVGL/loop task stack is only ~8 KB and MAX_MEDIA_FILES entries are ~5 KB.
@@ -191,6 +192,79 @@ void ui_set_file_select_callback(ui_file_select_cb_t select_cb) {
     s_file_select_cb = select_cb;
 }
 
+// Fill an lv_list with the scanned media entries (shared helper)
+static void populate_list(lv_obj_t* list) {
+    if (!list) return;
+
+    lv_obj_clean(list);
+
+    if (!sd_card_is_mounted()) {
+        sd_card_init();   // retry in case the card was inserted after boot
+    }
+
+    if (!sd_card_is_mounted()) {
+        lv_obj_t* b = lv_list_add_btn(list, LV_SYMBOL_WARNING, " Insert a MicroSD card");
+        lv_obj_set_style_text_color(b, lv_color_hex(0xFFAA00), LV_PART_MAIN);
+        lv_obj_t* b2 = lv_list_add_btn(list, LV_SYMBOL_FILE, " No card detected");
+        lv_obj_set_style_text_color(b2, lv_color_hex(0x777777), LV_PART_MAIN);
+        return;
+    }
+
+    s_file_count = sd_card_scan_media_files("/", s_files, MAX_MEDIA_FILES);
+
+    if (s_file_count == 0) {
+        lv_obj_t* b = lv_list_add_btn(list, LV_SYMBOL_FILE, " No videos on card");
+        lv_obj_set_style_text_color(b, lv_color_hex(0xAAAAAA), LV_PART_MAIN);
+
+        lv_obj_t* b2 = lv_list_add_btn(list, LV_SYMBOL_LIST, " Supported: .mjpeg / .mjpg / .avi / .jpg");
+        lv_obj_set_style_text_color(b2, lv_color_hex(0x777777), LV_PART_MAIN);
+        lv_obj_set_style_text_font(b2, &lv_font_montserrat_12, LV_PART_MAIN);
+
+        char info[64];
+        snprintf(info, sizeof(info), " Card: %llu / %llu MB used",
+                 (unsigned long long)sd_card_get_used_mb(),
+                 (unsigned long long)sd_card_get_total_mb());
+        lv_obj_t* b3 = lv_list_add_btn(list, LV_SYMBOL_SD_CARD, info);
+        lv_obj_set_style_text_color(b3, lv_color_hex(0x666666), LV_PART_MAIN);
+        lv_obj_set_style_text_font(b3, &lv_font_montserrat_12, LV_PART_MAIN);
+        return;
+    }
+
+    for (int i = 0; i < s_file_count; i++) {
+        char desc[128];
+        lv_obj_t* btn;
+
+        if (s_files[i].is_directory) {
+            snprintf(desc, sizeof(desc), " %s  (folder)", s_files[i].filename);
+            btn = lv_list_add_btn(list, LV_SYMBOL_DIRECTORY, desc);
+            lv_obj_set_style_text_color(btn, lv_color_hex(0xAAAAAA), LV_PART_MAIN);
+        } else {
+            snprintf(desc, sizeof(desc), " %s  (%lu KB)",
+                     s_files[i].filename,
+                     (unsigned long)(s_files[i].size_bytes / 1024));
+            btn = lv_list_add_btn(list, LV_SYMBOL_VIDEO, desc);
+            lv_obj_set_style_text_color(btn, lv_color_hex(0xE0E0E0), LV_PART_MAIN);
+            lv_obj_add_event_cb(btn, file_item_clicked_cb, LV_EVENT_CLICKED,
+                                (void*)(intptr_t)(i + 1));
+        }
+    }
+}
+
+// Re-scan the card and rebuild the inline list inside the main viewport
+void ui_refresh_file_list(void) {
+    populate_list(s_file_list);
+}
+
+// Show the inline file list (idle) or hide it so decoded video frames stay visible
+void ui_show_file_list(bool visible) {
+    if (!s_file_list) return;
+    if (visible) {
+        lv_obj_clear_flag(s_file_list, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(s_file_list, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
 void ui_init(void) {
     lv_obj_t* scr = lv_scr_act();
     lv_obj_clean(scr);
@@ -233,11 +307,14 @@ void ui_init(void) {
     lv_obj_set_style_radius(s_video_viewport, 10, LV_PART_MAIN);
     lv_obj_clear_flag(s_video_viewport, LV_OBJ_FLAG_SCROLLABLE);
 
-    lv_obj_t* vp_placeholder = lv_label_create(s_video_viewport);
-    lv_label_set_text(vp_placeholder, "Select video to play\n(ST7796 320x480 DMA Ready)");
-    lv_obj_set_style_text_align(vp_placeholder, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
-    lv_obj_set_style_text_color(vp_placeholder, lv_color_hex(0x555555), LV_PART_MAIN);
-    lv_obj_center(vp_placeholder);
+    // Inline media browser living inside the viewport (replaces the old placeholder)
+    s_file_list = lv_list_create(s_video_viewport);
+    lv_obj_set_size(s_file_list, LV_PCT(100), LV_PCT(100));
+    lv_obj_center(s_file_list);
+    lv_obj_set_style_bg_color(s_file_list, lv_color_hex(0x000000), LV_PART_MAIN);
+    lv_obj_set_style_border_width(s_file_list, 0, LV_PART_MAIN);
+    lv_obj_set_style_radius(s_file_list, 8, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(s_file_list, 2, LV_PART_MAIN);
 
     // ==========================================
     // 3. BOTTOM CONTROL DOCK
