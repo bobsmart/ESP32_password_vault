@@ -29,6 +29,8 @@ typedef struct {
     void (*volume)(uint8_t pct);
     void (*brightness)(uint8_t pct);
     void (*rescan)(void);
+    void (*bt_set_enabled)(bool on);
+    const char* (*bt_status)(void);
 } ui_callbacks_t;
 
 void ui_init(void);
@@ -47,6 +49,9 @@ void ui_toast(const char* msg);
 
 // Sync a slider without firing its callback
 void ui_sync_volume(uint8_t pct);
+
+// Refresh the Bluetooth row (state text + switch) from the app layer
+void ui_refresh_bt(void);
 
 #ifdef __cplusplus
 }

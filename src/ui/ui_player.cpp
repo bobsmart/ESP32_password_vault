@@ -45,6 +45,8 @@ static lv_obj_t* s_lbl_play_icon = NULL;
 static lv_obj_t* s_slider_vol = NULL;
 static lv_obj_t* s_slider_bright = NULL;
 static lv_obj_t* s_lbl_card = NULL;
+static lv_obj_t* s_sw_bt = NULL;
+static lv_obj_t* s_lbl_bt = NULL;
 
 static lv_obj_t* s_modal = NULL;
 static lv_obj_t* s_viewer = NULL;
@@ -522,6 +524,16 @@ static void rescan_cb(lv_event_t* e) {
     ui_refresh_music();
 }
 
+static void bt_switch_cb(lv_event_t* e) {
+    lv_obj_t* sw = lv_event_get_target(e);
+    bool on = lv_obj_has_state(sw, LV_STATE_CHECKED);
+
+    if (on) ui_toast("Starting Bluetooth..."); else ui_toast("Bluetooth off");
+
+    if (s_cb.bt_set_enabled) s_cb.bt_set_enabled(on);
+    ui_refresh_bt();
+}
+
 static void playlist_btn_cb(lv_event_t* e) {
     (void)e;
     lv_obj_t* list = NULL;
@@ -773,21 +785,39 @@ static void build_settings(void) {
     lv_obj_t* lv2 = lv_label_create(s_settings);
     lv_label_set_text(lv2, "Brightness");
     lv_obj_set_style_text_color(lv2, lv_color_hex(C_TEXT), LV_PART_MAIN);
-    lv_obj_align(lv2, LV_ALIGN_TOP_LEFT, 16, 96);
+    lv_obj_align(lv2, LV_ALIGN_TOP_LEFT, 16, 90);
 
     s_slider_bright = lv_slider_create(s_settings);
     lv_obj_set_size(s_slider_bright, 300, 12);
-    lv_obj_align(s_slider_bright, LV_ALIGN_TOP_LEFT, 150, 96);
+    lv_obj_align(s_slider_bright, LV_ALIGN_TOP_LEFT, 150, 90);
     lv_slider_set_range(s_slider_bright, 10, 100);
     lv_slider_set_value(s_slider_bright, 80, LV_ANIM_OFF);
     lv_obj_set_style_bg_color(s_slider_bright, lv_color_hex(C_ACCENT), LV_PART_INDICATOR);
     lv_obj_add_event_cb(s_slider_bright, bright_slider_cb, LV_EVENT_VALUE_CHANGED, NULL);
 
+    // Bluetooth (BLE remote pairing)
+    lv_obj_t* lvbt = lv_label_create(s_settings);
+    lv_label_set_text(lvbt, LV_SYMBOL_BLUETOOTH "  Bluetooth");
+    lv_obj_set_style_text_color(lvbt, lv_color_hex(C_TEXT), LV_PART_MAIN);
+    lv_obj_align(lvbt, LV_ALIGN_TOP_LEFT, 16, 124);
+
+    s_sw_bt = lv_switch_create(s_settings);
+    lv_obj_set_size(s_sw_bt, 52, 26);
+    lv_obj_align(s_sw_bt, LV_ALIGN_TOP_LEFT, 150, 120);
+    lv_obj_set_style_bg_color(s_sw_bt, lv_color_hex(C_ACCENT), LV_PART_INDICATOR | LV_STATE_CHECKED);
+    lv_obj_add_event_cb(s_sw_bt, bt_switch_cb, LV_EVENT_VALUE_CHANGED, NULL);
+
+    s_lbl_bt = lv_label_create(s_settings);
+    lv_label_set_text(s_lbl_bt, "Off");
+    lv_obj_set_style_text_color(s_lbl_bt, lv_color_hex(C_DIM), LV_PART_MAIN);
+    lv_obj_set_style_text_font(s_lbl_bt, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_align(s_lbl_bt, LV_ALIGN_TOP_LEFT, 214, 126);
+
     // Card info
     lv_obj_t* lv3 = lv_label_create(s_settings);
     lv_label_set_text(lv3, LV_SYMBOL_SD_CARD "  Card");
     lv_obj_set_style_text_color(lv3, lv_color_hex(C_TEXT), LV_PART_MAIN);
-    lv_obj_align(lv3, LV_ALIGN_TOP_LEFT, 16, 136);
+    lv_obj_align(lv3, LV_ALIGN_TOP_LEFT, 16, 158);
 
     s_lbl_card = lv_label_create(s_settings);
     char buf[64];
@@ -796,12 +826,12 @@ static void build_settings(void) {
              (unsigned long long)sd_card_get_total_mb());
     lv_label_set_text(s_lbl_card, buf);
     lv_obj_set_style_text_color(s_lbl_card, lv_color_hex(C_DIM), LV_PART_MAIN);
-    lv_obj_align(s_lbl_card, LV_ALIGN_TOP_LEFT, 150, 136);
+    lv_obj_align(s_lbl_card, LV_ALIGN_TOP_LEFT, 150, 158);
 
     // Rescan
     lv_obj_t* rs = lv_btn_create(s_settings);
     lv_obj_set_size(rs, 160, 38);
-    lv_obj_align(rs, LV_ALIGN_TOP_LEFT, 16, 176);
+    lv_obj_align(rs, LV_ALIGN_TOP_LEFT, 16, 190);
     lv_obj_set_style_radius(rs, 10, LV_PART_MAIN);
     lv_obj_set_style_bg_color(rs, lv_color_hex(C_BAR2), LV_PART_MAIN);
     lv_obj_add_event_cb(rs, rescan_cb, LV_EVENT_CLICKED, NULL);
@@ -811,10 +841,10 @@ static void build_settings(void) {
 
     // About
     lv_obj_t* about = lv_label_create(s_settings);
-    lv_label_set_text(about, "ESP32-S3 media player  ·  ES3C40P\nMP3 / WAV / FLAC audio  ·  JPEG / BMP images");
+    lv_label_set_text(about, "ESP32-S3 media player · ES3C40P\nMP3/WAV/FLAC audio · JPEG/BMP/PNG images · BLE remote");
     lv_obj_set_style_text_color(about, lv_color_hex(C_DIM), LV_PART_MAIN);
     lv_obj_set_style_text_font(about, &lv_font_montserrat_12, LV_PART_MAIN);
-    lv_obj_align(about, LV_ALIGN_BOTTOM_LEFT, 16, -14);
+    lv_obj_align(about, LV_ALIGN_BOTTOM_LEFT, 16, -10);
 }
 
 // =============================================================================
@@ -897,4 +927,21 @@ void ui_toast(const char* msg) {
 
 void ui_sync_volume(uint8_t pct) {
     if (s_slider_vol) lv_slider_set_value(s_slider_vol, pct, LV_ANIM_OFF);
+}
+
+void ui_refresh_bt(void) {
+    if (!s_lbl_bt) return;
+
+    const char* st = s_cb.bt_status ? s_cb.bt_status() : "Off";
+    const char* cur = lv_label_get_text(s_lbl_bt);
+    if (!cur || strcmp(cur, st) != 0) {
+        lv_label_set_text(s_lbl_bt, st);
+    }
+
+    if (s_sw_bt) {
+        bool on = (strcmp(st, "Off") != 0);
+        bool checked = lv_obj_has_state(s_sw_bt, LV_STATE_CHECKED);
+        if (on && !checked) lv_obj_add_state(s_sw_bt, LV_STATE_CHECKED);
+        else if (!on && checked) lv_obj_clear_state(s_sw_bt, LV_STATE_CHECKED);
+    }
 }

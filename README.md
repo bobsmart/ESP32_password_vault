@@ -36,8 +36,29 @@ Home
 │   └── Playlist    current queue, long-press removes, Clear button
 │   └── Fixed mini player:  ⏮  ⏯  ⏭   title/artist + elapsed   volume   ☰ playlist
 ├── Images          tap a file to view full-screen, tap again to return
-└── Settings        volume, brightness, SD usage, rescan
+└── Settings        volume, brightness, Bluetooth pairing, SD usage, rescan
 ```
+
+## Bluetooth
+
+ESP32-S3 has **BLE 5.0 only** — there is no Classic Bluetooth stack, so it cannot act as an A2DP speaker/headphone sink. Bluetooth is therefore a **BLE media remote**: toggle it on in *Settings → Bluetooth* and the device advertises as `ESP32-Media`.
+
+* **State shown in Settings:** `Off` → `Advertising` → `Connected`
+* The BLE stack is only initialised while the switch is on (`BLEDevice::deinit(true)` frees the heap again)
+* Advertising restarts automatically after a disconnect
+
+GATT profile:
+
+| UUID | Type | Purpose |
+| :--- | :--- | :--- |
+| `a0e10000-1234-5678-9abc-def012345678` | Service | Media remote |
+| `a0e10001-…` | Write / Write-NoRsp | Command byte (see below) |
+| `a0e10002-…` | Read / Notify | `"Title - Artist"` of the current track |
+
+Command bytes: `0x01` play/pause · `0x02` next · `0x03` prev · `0x04` volume up · `0x05` volume down
+
+Connect with any BLE scanner app (nRF Connect, LightBlue) and write to the command characteristic.
+
 
 * **Short press** on a song/folder → plays it
 * **Long press** on a song/folder/artist/album → appends to the current playlist

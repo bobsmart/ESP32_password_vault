@@ -9,6 +9,7 @@
 #include "media_library.h"
 #include "audio_mp3.h"
 #include "audio_codec.h"
+#include "bt_remote.h"
 #include "ui/ui_player.h"
 
 // =============================================================================
@@ -69,6 +70,11 @@ static void start_track(int lib_index) {
         s_current_lib = lib_index;
         ui_set_now_playing(t->title, t->artist, true, false);
         ui_toast("Playing");
+
+        // Mirror state to paired BLE peers
+        char now[80];
+        snprintf(now, sizeof(now), "%s - %s", t->title, t->artist);
+        bt_remote_publish_now_playing(now);
     } else {
         ui_toast("Cannot open track");
     }
@@ -150,6 +156,52 @@ static void cb_rescan(void) {
     media_library_scan();
 }
 
+// ---------------------------------------------------------------------------
+// Bluetooth (BLE remote)
+// ---------------------------------------------------------------------------
+static bool s_bt_wanted = false;
+
+static void cb_bt_set_enabled(bool on) {
+    s_bt_wanted = on;
+    if (on) {
+        if (!bt_remote_enable("ESP32-Media")) {
+            Serial.println("[BLE] enable failed");
+            ui_toast("Bluetooth failed");
+            s_bt_wanted = false;
+        } else {
+            ui_toast("BLE pairing active");
+        }
+    } else {
+        bt_remote_disable();
+        ui_toast("Bluetooth off");
+    }
+}
+
+static const char* cb_bt_status(void) {
+    return bt_remote_status_text();
+}
+
+static void on_ble_command(uint8_t cmd) {
+    switch (cmd) {
+        case BT_CMD_PLAY_PAUSE: cb_transport(UI_ACTION_PLAY_PAUSE); break;
+        case BT_CMD_NEXT:       cb_transport(UI_ACTION_NEXT); break;
+        case BT_CMD_PREV:       cb_transport(UI_ACTION_PREV); break;
+        case BT_CMD_VOL_UP: {
+            uint8_t v = mp3_player_get_volume();
+            v = (v > 90) ? 100 : (uint8_t)(v + 10);
+            cb_volume(v);
+            break;
+        }
+        case BT_CMD_VOL_DOWN: {
+            uint8_t v = mp3_player_get_volume();
+            v = (v < 10) ? 0 : (uint8_t)(v - 10);
+            cb_volume(v);
+            break;
+        }
+        default: break;
+    }
+}
+
 static void on_track_finished(void) {
     play_next(+1);
 }
@@ -227,11 +279,17 @@ void setup() {
         .volume = cb_volume,
         .brightness = cb_brightness,
         .rescan = cb_rescan,
+        .bt_set_enabled = cb_bt_set_enabled,
+        .bt_status = cb_bt_status,
     };
     ui_init();
     ui_set_callbacks(&cb);
     ui_sync_volume(mp3_player_get_volume());
     ui_refresh_music();
+    ui_refresh_bt();
+
+    // BLE remote command routing
+    bt_remote_set_command_cb(on_ble_command);
 
     Serial.println("[UI] Ready");
 }
@@ -246,6 +304,7 @@ void loop() {
         if (mp3_player_is_playing()) {
             ui_update_progress();
         }
+        ui_refresh_bt();
     }
 
     delay(3);
