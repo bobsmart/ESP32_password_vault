@@ -8,39 +8,45 @@
 extern "C" {
 #endif
 
-// Initialize the Video Player UI
+typedef enum {
+    UI_MODE_HOME = 0,
+    UI_MODE_MUSIC,
+    UI_MODE_IMAGES,
+    UI_MODE_SETTINGS
+} ui_mode_t;
+
+enum {
+    UI_ACTION_PREV = 0,
+    UI_ACTION_PLAY_PAUSE = 1,
+    UI_ACTION_NEXT = 2
+};
+
+typedef struct {
+    void (*play_track)(int lib_index);
+    void (*add_track)(int lib_index);
+    void (*add_folder)(const char* dir);
+    void (*transport)(int action);
+    void (*volume)(uint8_t pct);
+    void (*brightness)(uint8_t pct);
+    void (*rescan)(void);
+} ui_callbacks_t;
+
 void ui_init(void);
+void ui_set_callbacks(const ui_callbacks_t* cb);
+void ui_show_mode(ui_mode_t mode);
 
-// UI Update Helpers
-void ui_set_playback_state(bool is_playing);
-void ui_set_progress(uint32_t current_sec, uint32_t total_sec);
-void ui_set_title(const char* title);
-void ui_set_status(const char* status);
-void ui_set_volume(uint8_t vol_percent);
+// Rebuild all music lists (folders / artists / albums / playlist)
+void ui_refresh_music(void);
 
-// User Interaction Callbacks (can be hooked by media player engine)
-typedef void (*ui_play_pause_cb_t)(bool play);
-typedef void (*ui_seek_cb_t)(uint32_t target_sec);
-typedef void (*ui_volume_cb_t)(uint8_t volume);
-typedef void (*ui_file_open_cb_t)(void);
-typedef void (*ui_file_select_cb_t)(const char* full_path, const char* filename);
+// Update the fixed mini player bar
+void ui_set_now_playing(const char* title, const char* artist, bool playing, bool paused);
+void ui_update_progress(void);
 
-void ui_register_callbacks(ui_play_pause_cb_t play_cb,
-                           ui_seek_cb_t seek_cb,
-                           ui_volume_cb_t vol_cb,
-                           ui_file_open_cb_t file_cb);
+// Transient status message in the music header
+void ui_toast(const char* msg);
 
-void ui_set_file_select_callback(ui_file_select_cb_t select_cb);
-
-// Open the interactive File Browser modal dialog
-void ui_open_file_browser(void);
-void ui_close_file_browser(void);
-
-// Rebuild the inline file list shown in the main video viewport
-void ui_refresh_file_list(void);
-
-// Show/hide the inline list (hidden while video frames are being drawn)
-void ui_show_file_list(bool visible);
+// Sync a slider without firing its callback
+void ui_sync_volume(uint8_t pct);
 
 #ifdef __cplusplus
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #define LGFX_USE_V1
+#include <FS.h>          // must precede LovyanGFX: enables its filesystem templates
 #include <LovyanGFX.hpp>
 #include "pin_config.h"
 

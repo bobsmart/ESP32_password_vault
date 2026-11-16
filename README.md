@@ -1,94 +1,75 @@
-# ESP32-S3 Touchscreen Video Player (4.0" ST7796 + ES8311)
+# ESP32-S3 Touchscreen Media Player (4.0" ST7796 + ES8311)
 
-High-performance Motion JPEG & AVI video player firmware for the ESP32-S3 (ES3C40P) with integrated 4.0-inch IPS display, capacitive touch, I2S audio codec (ES8311), and 4-bit SDIO MicroSD card reader.
+Music and photo player firmware for the **ESP32-S3 (ES3C40P)** module with integrated 4.0" IPS touch display, ES8311 I2S audio codec and 4-bit SDIO card reader.
 
-## Hardware Specifications
-* **SoC:** ESP32-S3-WROOM-1 N16R8 (Dual-core Xtensa LX7 @ 240MHz, 16MB Flash, 8MB Octal PSRAM)
-* **Display:** 4.0" IPS TFT (320x480 resolution, ST7796S SPI Controller with hardware DMA)
-* **Touchscreen:** Capacitive Multi-touch (FT6336U over I2C, address `0x38`)
-* **Audio Subsystem:**
-  * Everest Semi ES8311 Low-Power Audio Codec (I2C address `0x18`, 16-bit Stereo I2S DAC)
-  * FM8002E Speaker Power Amplifier (`AMP_EN` on GPIO 1, active-LOW)
-* **Storage:** MicroSD Card Slot running in 4-bit SDIO mode (`SD_MMC` @ 40MHz)
-* **UI Engine:** LVGL 8 (custom dark video player theme) driven by LovyanGFX
+> Video (MJPEG/AVI) playback was **removed** — this display pipeline cannot sustain per-frame MJPEG decode + blit at a usable rate. The player now focuses on **MP3/WAV/FLAC audio** and **JPEG/BMP/PNG images**, which are well within the hardware's capability.
 
----
+## Hardware
+* **SoC:** ESP32-S3-WROOM-1 N16R8 (16 MB flash, 8 MB octal PSRAM)
+* **Display:** 4.0" IPS 320x480, ST7796S over 4-line SPI (DMA, 40 MHz)
+* **Touch:** FT6336U capacitive, I2C `0x38`
+* **Audio:** ES8311 codec (I2C `0x18`) + FM8002E speaker amp
+* **Storage:** MicroSD, 4-bit SDIO @ 40 MHz
+* **UI:** LVGL 8 on LovyanGFX
 
-## Hardware Pinout (ES3C40P)
+## Pinout (ES3C40P)
 
-| Subsystem | Signal | ESP32-S3 GPIO | Notes |
-| :--- | :--- | :--- | :--- |
-| **ST7796S Display** | CS | IO10 | Chip Select (Active LOW) |
-| | DC / RS | IO46 | Command / Data Select |
-| | SCLK | IO12 | Hardware SPI Clock |
-| | MOSI | IO11 | SPI Data Out |
-| | MISO | IO13 | SPI Data In |
-| | Backlight | IO45 | PWM Backlight Control |
-| **FT6336U Touch** | SDA | IO16 | Shared I2C0 Bus |
-| | SCL | IO15 | Shared I2C0 Bus |
-| | INT | IO17 | Touch Interrupt Input |
-| | RST | IO18 | Touch Hardware Reset |
-| **Audio Subsystem** | I2C SDA / SCL | IO16 / IO15 | ES8311 Control (0x18) |
-| | MCLK | IO4 | I2S Master Clock (256 * fs) |
-| | BCLK | IO5 | I2S Bit Clock |
-| | DOUT | IO8 | I2S Data Out (DAC / Speaker - *Note: LCDWiki table swapped IO6/IO8*) |
-| | WS / LRCK | IO7 | I2S Word Select |
-| | DIN | IO6 | I2S Data In (Microphone) |
-| | AMP_EN | IO1 | FM8002E Amp Enable (**Active LOW**) |
-| **MicroSD (SDIO 4-Bit)**| CLK | IO38 | SDIO Clock |
-| | CMD | IO40 | SDIO Command |
-| | D0, D1, D2, D3 | IO39, 41, 48, 47 | SDIO 4-Bit Data Bus |
-| **Status RGB LED** | DIN | IO42 | WS2812B NeoPixel |
+| Block | Signal | GPIO |
+| :--- | :--- | :--- |
+| ST7796S | CS / DC / SCLK / MOSI / MISO / BL | 10 / 46 / 12 / 11 / 13 / 45 |
+| FT6336U | SDA / SCL / INT / RST | 16 / 15 / 17 / 18 |
+| ES8311 | I2C SDA / SCL (`0x18`) | 16 / 15 |
+| I2S | MCLK / BCLK / DOUT / WS / DIN | 4 / 5 / **8** / 7 / **6** |
+| FM8002E | AMP_EN (active LOW = unmuted) | 1 |
+| MicroSD | CLK / CMD / D0-D3 | 38 / 40 / 39,41,48,47 |
 
----
+> ⚠️ The vendor wiki swaps I2S DO/DI: **DOUT is GPIO 8** (speaker) and **DIN is GPIO 6** (mic).
 
-## Features
-1. **Interactive Touchscreen GUI (LVGL 8):**
-   * Top bar with media title, playback status, and MicroSD card detection indicator.
-   * Central high-speed video viewport panel.
-   * Scrubber progress bar with dynamic `MM:SS / MM:SS` time display.
-   * Play / Pause toggle with tactile audio tone feedback.
-   * Interactive File Browser modal: scans `/sdcard` for `.mjpeg`, `.mjpg`, and `.avi` files.
-   * Hardware volume slider: directly writes to ES8311 digital volume registers in real-time.
-2. **Dual-Core Architecture:**
-   * **Core 1:** Dedicated high-priority video decoder task reading chunks and pushing frames to the ST7796 display with precision frame rate synchronization.
-   * **Core 0:** LVGL event handling, capacitive touch reading, and I2S audio stream feeding.
-3. **Anti-Pop Audio Sequencing:**
-   * Keeps FM8002E muted on boot until ES8311 registers and I2S clocks stabilize, then cleanly unmutes and plays a welcome chime.
+## App structure
 
----
-
-## Preparing Video Files on MicroSD
-
-Format your MicroSD card with FAT32 / exFAT. You can convert any MP4 or video file to Motion JPEG using `ffmpeg`:
-
-### Standard 320x240 @ 24fps (Fastest decode):
-```bash
-ffmpeg -i input.mp4 -vf "scale=320:240:force_original_aspect_ratio=decrease,pad=320:240:(ow-iw)/2:(oh-ih)/2" -r 24 -q:v 7 -an output.mjpeg
+```
+Home
+├── Music
+│   ├── Folders     navigate SD, short-press = play, long-press = queue
+│   ├── Artists     from ID3 TPE1, tap = track list, long-press = queue all
+│   ├── Albums      from ID3 TALB, same interaction
+│   └── Playlist    current queue, long-press removes, Clear button
+│   └── Fixed mini player:  ⏮  ⏯  ⏭   title/artist + elapsed   volume   ☰ playlist
+├── Images          tap a file to view full-screen, tap again to return
+└── Settings        volume, brightness, SD usage, rescan
 ```
 
-### Full Landscape 480x320 @ 20fps:
+* **Short press** on a song/folder → plays it
+* **Long press** on a song/folder/artist/album → appends to the current playlist
+* The mini player bar stays fixed at the bottom of Music mode and its `☰` button opens the playlist
+* Auto-advances to the next entry when a track finishes
+
+## Supported files
+| Type | Extensions |
+| :--- | :--- |
+| Audio | `.mp3`, `.wav`, `.flac`, `.aac`, `.m4a` |
+| Images | `.jpg`, `.jpeg`, `.png`, `.bmp` |
+
+SD card must be **FAT32** (MBR). Browsing paths are mount-relative (`/Music/song.mp3`).
+
+## Build & flash
+
 ```bash
-ffmpeg -i input.mp4 -vf "scale=480:320:force_original_aspect_ratio=decrease,pad=480:320:(ow-iw)/2:(oh-ih)/2" -r 20 -q:v 8 -an movie.mjpeg
-```
-
-Copy the `.mjpeg` or `.avi` files into the root directory of your MicroSD card and insert it into the board!
-
----
-
-## Building and Flashing
-
-Build firmware:
-```bash
-pio run
-```
-
-Flash firmware over USB-C (ensure USB CDC on boot is enabled):
-```bash
-pio run -t upload
-```
-
-Monitor serial logs:
-```bash
+pio run                 # build
+pio run -t upload       # flash over USB-C
 pio device monitor -b 115200
 ```
+
+Expected boot log:
+
+```
+[SD] Card Type: SDHC/SDXC | 30436 MB total, 1200 MB used
+[LIB] Indexed 42 audio track(s)
+[MP3] I2S MP3/AAC engine ready
+[UI] Ready
+```
+
+## Notes / gotchas
+* `ESP32-audioI2S` 4.0.1 ships without `Decoder::getStreamTitle()/whoIsIt()` definitions — `src/audio_decoder_shim.cpp` supplies them so the library links unmodified.
+* `FS.h` must be included **before** `LovyanGFX.hpp`, otherwise the `drawJpgFile(fs, …)` templates instantiate as abstract types.
+* LVGL is single-threaded: only the Arduino `loop()` task may call `lv_*`.

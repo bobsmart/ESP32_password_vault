@@ -1,437 +1,900 @@
 #include "ui/ui_player.h"
+#include "media_library.h"
 #include "sd_card_manager.h"
+#include "audio_mp3.h"
+// FS headers MUST precede LovyanGFX so its filesystem templates instantiate
+#include <FS.h>
+#include <SD_MMC.h>
+#include "display_instance.h"
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 
-static lv_obj_t* s_lbl_title = NULL;
-static lv_obj_t* s_lbl_status = NULL;
-static lv_obj_t* s_video_viewport = NULL;
-static lv_obj_t* s_btn_play = NULL;
+// =============================================================================
+// Palette
+// =============================================================================
+#define C_BG        0x101014
+#define C_BAR       0x1A1A22
+#define C_BAR2      0x22222C
+#define C_ACCENT    0x00E5FF
+#define C_TEXT      0xE8E8F0
+#define C_DIM       0x8A8A99
+#define C_WARN      0xFFB020
+
+// =============================================================================
+// State
+// =============================================================================
+static ui_callbacks_t s_cb;
+
+static lv_obj_t* s_home = NULL;
+static lv_obj_t* s_music = NULL;
+static lv_obj_t* s_images = NULL;
+static lv_obj_t* s_settings = NULL;
+
+static lv_obj_t* s_tabview = NULL;
+static lv_obj_t* s_list_folders = NULL;
+static lv_obj_t* s_list_artists = NULL;
+static lv_obj_t* s_list_albums = NULL;
+static lv_obj_t* s_list_playlist = NULL;
+static lv_obj_t* s_lbl_path = NULL;
+static lv_obj_t* s_lbl_toast = NULL;
+
+static lv_obj_t* s_mini_title = NULL;
+static lv_obj_t* s_mini_sub = NULL;
 static lv_obj_t* s_lbl_play_icon = NULL;
-static lv_obj_t* s_slider_progress = NULL;
-static lv_obj_t* s_lbl_time = NULL;
-static lv_obj_t* s_slider_volume = NULL;
-static lv_obj_t* s_file_browser_modal = NULL;
-static lv_obj_t* s_file_list = NULL;   // inline list inside the main viewport
+static lv_obj_t* s_slider_vol = NULL;
+static lv_obj_t* s_slider_bright = NULL;
+static lv_obj_t* s_lbl_card = NULL;
 
-// Static (BSS) storage for the file list — deliberately NOT on the stack, because
-// the LVGL/loop task stack is only ~8 KB and MAX_MEDIA_FILES entries are ~5 KB.
-static media_file_item_t s_files[MAX_MEDIA_FILES];
-static int s_file_count = 0;
+static lv_obj_t* s_modal = NULL;
+static lv_obj_t* s_viewer = NULL;
 
-static bool s_is_playing = false;
-static uint32_t s_total_duration = 0;
+static ui_mode_t s_mode = UI_MODE_HOME;
 
-static ui_play_pause_cb_t s_play_pause_cb = NULL;
-static ui_seek_cb_t s_seek_cb = NULL;
-static ui_volume_cb_t s_volume_cb = NULL;
-static ui_file_open_cb_t s_file_open_cb = NULL;
-static ui_file_select_cb_t s_file_select_cb = NULL;
+// Static storage (never on the LVGL task stack)
+static media_file_item_t s_dir_items[MAX_MEDIA_FILES];
+static int s_dir_count = 0;
+static media_file_item_t s_img_items[MAX_MEDIA_FILES];
+static int s_img_count = 0;
 
-static void btn_play_event_cb(lv_event_t* e) {
-    lv_event_code_t code = lv_event_get_code(e);
-    if (code == LV_EVENT_CLICKED) {
-        s_is_playing = !s_is_playing;
-        ui_set_playback_state(s_is_playing);
-        if (s_play_pause_cb) {
-            s_play_pause_cb(s_is_playing);
-        }
+static const char* s_artist_names[LIB_MAX_GROUPS];
+static const char* s_album_names[LIB_MAX_GROUPS];
+static int s_group_idx[LIB_MAX_TRACKS];
+static int s_group_n = 0;
+static char s_dir[80] = "/";
+static char s_cur_artist[48] = "";
+
+// =============================================================================
+// Small helpers
+// =============================================================================
+static lv_obj_t* mk_bar(lv_obj_t* parent, int32_t h, uint32_t color) {
+    lv_obj_t* o = lv_obj_create(parent);
+    lv_obj_set_size(o, LV_PCT(100), h);
+    lv_obj_set_style_bg_color(o, lv_color_hex(color), LV_PART_MAIN);
+    lv_obj_set_style_border_width(o, 0, LV_PART_MAIN);
+    lv_obj_set_style_radius(o, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(o, 4, LV_PART_MAIN);
+    lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE);
+    return o;
+}
+
+static lv_obj_t* mk_screen(lv_obj_t* parent) {
+    lv_obj_t* o = lv_obj_create(parent);
+    lv_obj_set_size(o, LV_PCT(100), LV_PCT(100));
+    lv_obj_set_style_bg_color(o, lv_color_hex(C_BG), LV_PART_MAIN);
+    lv_obj_set_style_border_width(o, 0, LV_PART_MAIN);
+    lv_obj_set_style_radius(o, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(o, 0, LV_PART_MAIN);
+    lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE);
+    return o;
+}
+
+static lv_obj_t* mk_icon_btn(lv_obj_t* parent, const char* symbol, int32_t size, lv_event_cb_t cb, void* ud) {
+    lv_obj_t* b = lv_btn_create(parent);
+    lv_obj_set_size(b, size, size);
+    lv_obj_set_style_radius(b, size / 2, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(b, lv_color_hex(C_BAR2), LV_PART_MAIN);
+    lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, ud);
+    lv_obj_t* l = lv_label_create(b);
+    lv_label_set_text(l, symbol);
+    lv_obj_set_style_text_color(l, lv_color_hex(C_TEXT), LV_PART_MAIN);
+    lv_obj_center(l);
+    return b;
+}
+
+static void set_screen(ui_mode_t mode) {
+    s_mode = mode;
+    if (s_home)     { if (mode == UI_MODE_HOME)     lv_obj_clear_flag(s_home, LV_OBJ_FLAG_HIDDEN);     else lv_obj_add_flag(s_home, LV_OBJ_FLAG_HIDDEN); }
+    if (s_music)    { if (mode == UI_MODE_MUSIC)    lv_obj_clear_flag(s_music, LV_OBJ_FLAG_HIDDEN);    else lv_obj_add_flag(s_music, LV_OBJ_FLAG_HIDDEN); }
+    if (s_images)   { if (mode == UI_MODE_IMAGES)   lv_obj_clear_flag(s_images, LV_OBJ_FLAG_HIDDEN);   else lv_obj_add_flag(s_images, LV_OBJ_FLAG_HIDDEN); }
+    if (s_settings) { if (mode == UI_MODE_SETTINGS) lv_obj_clear_flag(s_settings, LV_OBJ_FLAG_HIDDEN); else lv_obj_add_flag(s_settings, LV_OBJ_FLAG_HIDDEN); }
+}
+
+// =============================================================================
+// Modal
+// =============================================================================
+static void modal_close(void) {
+    if (s_modal) {
+        lv_obj_del(s_modal);
+        s_modal = NULL;
     }
 }
 
-static void slider_progress_event_cb(lv_event_t* e) {
-    lv_event_code_t code = lv_event_get_code(e);
-    if (code == LV_EVENT_VALUE_CHANGED || code == LV_EVENT_RELEASED) {
-        int32_t val = lv_slider_get_value(s_slider_progress);
-        if (code == LV_EVENT_RELEASED && s_seek_cb && s_total_duration > 0) {
-            uint32_t seek_sec = (val * s_total_duration) / 1000;
-            s_seek_cb(seek_sec);
-        }
-    }
+static void modal_close_cb(lv_event_t* e) {
+    (void)e;
+    modal_close();
 }
 
-static void slider_volume_event_cb(lv_event_t* e) {
-    lv_event_code_t code = lv_event_get_code(e);
-    if (code == LV_EVENT_VALUE_CHANGED) {
-        int32_t val = lv_slider_get_value(s_slider_volume);
-        if (s_volume_cb) {
-            s_volume_cb((uint8_t)val);
-        }
-    }
-}
-
-static void btn_files_event_cb(lv_event_t* e) {
-    if (lv_event_get_code(e) == LV_EVENT_CLICKED) {
-        if (s_file_open_cb) {
-            s_file_open_cb();
-        }
-        ui_open_file_browser();
-    }
-}
-
-static void modal_close_event_cb(lv_event_t* e) {
-    if (lv_event_get_code(e) == LV_EVENT_CLICKED) {
-        ui_close_file_browser();
-    }
-}
-
-static void file_item_clicked_cb(lv_event_t* e) {
-    if (lv_event_get_code(e) == LV_EVENT_CLICKED) {
-        // user_data carries (index + 1); 0/NULL means "not selectable"
-        int idx = (int)(intptr_t)lv_event_get_user_data(e) - 1;
-        if (idx >= 0 && idx < s_file_count && !s_files[idx].is_directory && s_file_select_cb) {
-            s_file_select_cb(s_files[idx].full_path, s_files[idx].filename);
-        }
-        ui_close_file_browser();
-    }
-}
-
-void ui_close_file_browser(void) {
-    if (s_file_browser_modal) {
-        lv_obj_del(s_file_browser_modal);
-        s_file_browser_modal = NULL;
-    }
-}
-
-void ui_open_file_browser(void) {
-    if (s_file_browser_modal) {
-        ui_close_file_browser();
-        return;
-    }
-
+static lv_obj_t* modal_create(const char* title, lv_obj_t** list_out) {
+    modal_close();
     lv_obj_t* scr = lv_scr_act();
+    s_modal = lv_obj_create(scr);
+    lv_obj_set_size(s_modal, LV_PCT(90), LV_PCT(82));
+    lv_obj_center(s_modal);
+    lv_obj_set_style_bg_color(s_modal, lv_color_hex(C_BAR), LV_PART_MAIN);
+    lv_obj_set_style_border_color(s_modal, lv_color_hex(C_ACCENT), LV_PART_MAIN);
+    lv_obj_set_style_border_width(s_modal, 2, LV_PART_MAIN);
+    lv_obj_set_style_radius(s_modal, 10, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(s_modal, 6, LV_PART_MAIN);
 
-    // Modal background overlay
-    s_file_browser_modal = lv_obj_create(scr);
-    lv_obj_set_size(s_file_browser_modal, LV_PCT(88), LV_PCT(84));
-    lv_obj_center(s_file_browser_modal);
-    lv_obj_set_style_bg_color(s_file_browser_modal, lv_color_hex(0x1A1A1A), LV_PART_MAIN);
-    lv_obj_set_style_border_color(s_file_browser_modal, lv_color_hex(0x00E5FF), LV_PART_MAIN);
-    lv_obj_set_style_border_width(s_file_browser_modal, 2, LV_PART_MAIN);
-    lv_obj_set_style_radius(s_file_browser_modal, 12, LV_PART_MAIN);
-    lv_obj_set_style_pad_all(s_file_browser_modal, 8, LV_PART_MAIN);
+    lv_obj_t* hdr = mk_bar(s_modal, 32, C_BAR2);
+    lv_obj_align(hdr, LV_ALIGN_TOP_MID, 0, 0);
+    lv_obj_t* l = lv_label_create(hdr);
+    lv_label_set_text(l, title ? title : "");
+    lv_obj_set_style_text_color(l, lv_color_hex(C_ACCENT), LV_PART_MAIN);
+    lv_obj_align(l, LV_ALIGN_LEFT_MID, 4, 0);
 
-    // Modal Header
-    lv_obj_t* header = lv_obj_create(s_file_browser_modal);
-    lv_obj_set_size(header, LV_PCT(100), 34);
-    lv_obj_align(header, LV_ALIGN_TOP_MID, 0, 0);
-    lv_obj_set_style_bg_color(header, lv_color_hex(0x252525), LV_PART_MAIN);
-    lv_obj_set_style_pad_all(header, 4, LV_PART_MAIN);
-    lv_obj_clear_flag(header, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_t* close = mk_icon_btn(hdr, LV_SYMBOL_CLOSE, 24, modal_close_cb, NULL);
+    lv_obj_align(close, LV_ALIGN_RIGHT_MID, 0, 0);
+    lv_obj_set_style_bg_color(close, lv_color_hex(0xCC3344), LV_PART_MAIN);
 
-    lv_obj_t* lbl_title = lv_label_create(header);
-    lv_label_set_text(lbl_title, LV_SYMBOL_SD_CARD " MicroSD Media Files");
-    lv_obj_set_style_text_color(lbl_title, lv_color_hex(0x00E5FF), LV_PART_MAIN);
-    lv_obj_align(lbl_title, LV_ALIGN_LEFT_MID, 6, 0);
-
-    lv_obj_t* btn_close = lv_btn_create(header);
-    lv_obj_set_size(btn_close, 26, 26);
-    lv_obj_align(btn_close, LV_ALIGN_RIGHT_MID, 0, 0);
-    lv_obj_set_style_bg_color(btn_close, lv_color_hex(0xEE3333), LV_PART_MAIN);
-    lv_obj_set_style_radius(btn_close, 13, LV_PART_MAIN);
-    lv_obj_add_event_cb(btn_close, modal_close_event_cb, LV_EVENT_CLICKED, NULL);
-
-    lv_obj_t* lbl_close = lv_label_create(btn_close);
-    lv_label_set_text(lbl_close, LV_SYMBOL_CLOSE);
-    lv_obj_center(lbl_close);
-
-    // File List Container
-    lv_obj_t* list = lv_list_create(s_file_browser_modal);
+    lv_obj_t* list = lv_list_create(s_modal);
     lv_obj_set_size(list, LV_PCT(100), LV_PCT(80));
     lv_obj_align(list, LV_ALIGN_BOTTOM_MID, 0, 0);
-    lv_obj_set_style_bg_color(list, lv_color_hex(0x161616), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(list, lv_color_hex(C_BG), LV_PART_MAIN);
     lv_obj_set_style_border_width(list, 0, LV_PART_MAIN);
 
-    if (!sd_card_is_mounted()) {
-        // Retry once — the card may have been inserted after boot
-        sd_card_init();
-    }
-
-    if (!sd_card_is_mounted()) {
-        lv_obj_t* btn = lv_list_add_btn(list, LV_SYMBOL_WARNING, " MicroSD card not mounted");
-        lv_obj_set_style_text_color(btn, lv_color_hex(0xFFAA00), LV_PART_MAIN);
-        return;
-    }
-
-    // Scan card root (mount-relative path "/") — FS prepends the "/sdcard" mount point
-    s_file_count = sd_card_scan_media_files("/", s_files, MAX_MEDIA_FILES);
-
-    if (s_file_count == 0) {
-        lv_obj_t* btn = lv_list_add_btn(list, LV_SYMBOL_FILE, " No .mjpeg / .avi / .jpg files found");
-        lv_obj_set_style_text_color(btn, lv_color_hex(0x888888), LV_PART_MAIN);
-
-        char info[64];
-        snprintf(info, sizeof(info), " Card: %llu MB used / %llu MB",
-                 (unsigned long long)sd_card_get_used_mb(),
-                 (unsigned long long)sd_card_get_total_mb());
-        lv_obj_t* b2 = lv_list_add_btn(list, LV_SYMBOL_SD_CARD, info);
-        lv_obj_set_style_text_color(b2, lv_color_hex(0x666666), LV_PART_MAIN);
-    } else {
-        for (int i = 0; i < s_file_count; i++) {
-            char desc[128];
-            lv_obj_t* btn;
-
-            if (s_files[i].is_directory) {
-                snprintf(desc, sizeof(desc), " %s  (folder)", s_files[i].filename);
-                btn = lv_list_add_btn(list, LV_SYMBOL_DIRECTORY, desc);
-                lv_obj_set_style_text_color(btn, lv_color_hex(0xAAAAAA), LV_PART_MAIN);
-            } else {
-                snprintf(desc, sizeof(desc), " %s  (%lu KB)",
-                         s_files[i].filename,
-                         (unsigned long)(s_files[i].size_bytes / 1024));
-                btn = lv_list_add_btn(list, LV_SYMBOL_VIDEO, desc);
-                // Index+1 as user data (NULL/0 is reserved for "no user data")
-                lv_obj_add_event_cb(btn, file_item_clicked_cb, LV_EVENT_CLICKED,
-                                    (void*)(intptr_t)(i + 1));
-            }
-        }
-    }
+    if (list_out) *list_out = list;
+    return s_modal;
 }
 
-void ui_set_file_select_callback(ui_file_select_cb_t select_cb) {
-    s_file_select_cb = select_cb;
+// =============================================================================
+// Track-group modal (artist / album contents)
+// =============================================================================
+static void group_track_click_cb(lv_event_t* e) {
+    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+    if (s_cb.play_track) s_cb.play_track(idx);
+    modal_close();
 }
 
-// Fill an lv_list with the scanned media entries (shared helper)
-static void populate_list(lv_obj_t* list) {
+static void group_track_long_cb(lv_event_t* e) {
+    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+    if (s_cb.add_track) s_cb.add_track(idx);
+    if (s_cb.add_track) ui_toast("Added to playlist");
+}
+
+static void open_group_modal(const char* title, const int* idxs, int n) {
+    lv_obj_t* list = NULL;
+    modal_create(title, &list);
     if (!list) return;
 
-    lv_obj_clean(list);
-
-    if (!sd_card_is_mounted()) {
-        sd_card_init();   // retry in case the card was inserted after boot
-    }
-
-    if (!sd_card_is_mounted()) {
-        lv_obj_t* b = lv_list_add_btn(list, LV_SYMBOL_WARNING, " Insert a MicroSD card");
-        lv_obj_set_style_text_color(b, lv_color_hex(0xFFAA00), LV_PART_MAIN);
-        lv_obj_t* b2 = lv_list_add_btn(list, LV_SYMBOL_FILE, " No card detected");
-        lv_obj_set_style_text_color(b2, lv_color_hex(0x777777), LV_PART_MAIN);
+    if (n == 0) {
+        lv_list_add_btn(list, LV_SYMBOL_FILE, " (empty)");
         return;
     }
 
-    s_file_count = sd_card_scan_media_files("/", s_files, MAX_MEDIA_FILES);
-
-    if (s_file_count == 0) {
-        lv_obj_t* b = lv_list_add_btn(list, LV_SYMBOL_FILE, " No videos on card");
-        lv_obj_set_style_text_color(b, lv_color_hex(0xAAAAAA), LV_PART_MAIN);
-
-        lv_obj_t* b2 = lv_list_add_btn(list, LV_SYMBOL_LIST, " Supported: .mjpeg / .mjpg / .avi / .jpg");
-        lv_obj_set_style_text_color(b2, lv_color_hex(0x777777), LV_PART_MAIN);
-        lv_obj_set_style_text_font(b2, &lv_font_montserrat_12, LV_PART_MAIN);
-
-        char info[64];
-        snprintf(info, sizeof(info), " Card: %llu / %llu MB used",
-                 (unsigned long long)sd_card_get_used_mb(),
-                 (unsigned long long)sd_card_get_total_mb());
-        lv_obj_t* b3 = lv_list_add_btn(list, LV_SYMBOL_SD_CARD, info);
-        lv_obj_set_style_text_color(b3, lv_color_hex(0x666666), LV_PART_MAIN);
-        lv_obj_set_style_text_font(b3, &lv_font_montserrat_12, LV_PART_MAIN);
-        return;
+    for (int i = 0; i < n; i++) {
+        const track_t* t = media_library_track(idxs[i]);
+        if (!t) continue;
+        char buf[96];
+        snprintf(buf, sizeof(buf), " %s", t->title);
+        lv_obj_t* b = lv_list_add_btn(list, LV_SYMBOL_AUDIO, buf);
+        lv_obj_set_style_text_color(b, lv_color_hex(C_TEXT), LV_PART_MAIN);
+        lv_obj_add_event_cb(b, group_track_click_cb, LV_EVENT_CLICKED, (void*)(intptr_t)idxs[i]);
+        lv_obj_add_event_cb(b, group_track_long_cb, LV_EVENT_LONG_PRESSED, (void*)(intptr_t)idxs[i]);
     }
+}
 
-    for (int i = 0; i < s_file_count; i++) {
-        char desc[128];
-        lv_obj_t* btn;
+// =============================================================================
+// FOLDERS tab
+// =============================================================================
+static void folder_enter(const char* path) {
+    strncpy(s_dir, path, sizeof(s_dir) - 1);
+    s_dir[sizeof(s_dir) - 1] = '\0';
+}
 
-        if (s_files[i].is_directory) {
-            snprintf(desc, sizeof(desc), " %s  (folder)", s_files[i].filename);
-            btn = lv_list_add_btn(list, LV_SYMBOL_DIRECTORY, desc);
-            lv_obj_set_style_text_color(btn, lv_color_hex(0xAAAAAA), LV_PART_MAIN);
+static void folder_parent(void) {
+    char* slash = strrchr(s_dir, '/');
+    if (slash && slash != s_dir) {
+        *slash = '\0';
+    } else {
+        strcpy(s_dir, "/");
+    }
+}
+
+static void folder_item_click_cb(lv_event_t* e) {
+    int i = (int)(intptr_t)lv_event_get_user_data(e);
+    if (i < 0 || i >= s_dir_count) return;
+
+    if (s_dir_items[i].is_directory) {
+        if (strcmp(s_dir_items[i].filename, "..") == 0) {
+            folder_parent();
+            ui_refresh_music();
         } else {
-            snprintf(desc, sizeof(desc), " %s  (%lu KB)",
-                     s_files[i].filename,
-                     (unsigned long)(s_files[i].size_bytes / 1024));
-            btn = lv_list_add_btn(list, LV_SYMBOL_VIDEO, desc);
-            lv_obj_set_style_text_color(btn, lv_color_hex(0xE0E0E0), LV_PART_MAIN);
-            lv_obj_add_event_cb(btn, file_item_clicked_cb, LV_EVENT_CLICKED,
-                                (void*)(intptr_t)(i + 1));
+            folder_enter(s_dir_items[i].full_path);
+            ui_refresh_music();
+        }
+        return;
+    }
+
+    int lib = media_library_find_by_path(s_dir_items[i].full_path);
+    if (lib >= 0) {
+        if (s_cb.play_track) s_cb.play_track(lib);
+    } else {
+        ui_toast("Track not indexed - rescan");
+    }
+}
+
+static void folder_item_long_cb(lv_event_t* e) {
+    int i = (int)(intptr_t)lv_event_get_user_data(e);
+    if (i < 0 || i >= s_dir_count) return;
+
+    if (s_dir_items[i].is_directory) {
+        if (strcmp(s_dir_items[i].filename, "..") == 0) return;
+        if (s_cb.add_folder) {
+            s_cb.add_folder(s_dir_items[i].full_path);
+            ui_toast("Folder added to playlist");
+        }
+    } else {
+        int lib = media_library_find_by_path(s_dir_items[i].full_path);
+        if (lib >= 0 && s_cb.add_track) {
+            s_cb.add_track(lib);
+            ui_toast("Added to playlist");
         }
     }
 }
 
-// Re-scan the card and rebuild the inline list inside the main viewport
-void ui_refresh_file_list(void) {
-    populate_list(s_file_list);
-}
+static void refresh_folders(void) {
+    if (!s_list_folders) return;
 
-// Show the inline file list (idle) or hide it so decoded video frames stay visible
-void ui_show_file_list(bool visible) {
-    if (!s_file_list) return;
-    if (visible) {
-        lv_obj_clear_flag(s_file_list, LV_OBJ_FLAG_HIDDEN);
-    } else {
-        lv_obj_add_flag(s_file_list, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_clean(s_list_folders);
+    s_dir_count = sd_card_scan_files(s_dir, s_dir_items, MAX_MEDIA_FILES, SD_FILTER_AUDIO);
+
+    if (s_lbl_path) lv_label_set_text(s_lbl_path, s_dir);
+
+    if (s_dir_count == 0) {
+        lv_obj_t* b = lv_list_add_btn(s_list_folders, LV_SYMBOL_FILE, " No music in this folder");
+        lv_obj_set_style_text_color(b, lv_color_hex(C_DIM), LV_PART_MAIN);
+        return;
+    }
+
+    for (int i = 0; i < s_dir_count; i++) {
+        char buf[96];
+        lv_obj_t* b;
+
+        if (s_dir_items[i].is_directory) {
+            snprintf(buf, sizeof(buf), " %s", s_dir_items[i].filename);
+            b = lv_list_add_btn(s_list_folders, LV_SYMBOL_DIRECTORY, buf);
+            lv_obj_set_style_text_color(b, lv_color_hex(C_ACCENT), LV_PART_MAIN);
+        } else {
+            snprintf(buf, sizeof(buf), " %s   %lu KB", s_dir_items[i].filename,
+                     (unsigned long)(s_dir_items[i].size_bytes / 1024));
+            b = lv_list_add_btn(s_list_folders, LV_SYMBOL_AUDIO, buf);
+            lv_obj_set_style_text_color(b, lv_color_hex(C_TEXT), LV_PART_MAIN);
+        }
+        lv_obj_add_event_cb(b, folder_item_click_cb, LV_EVENT_CLICKED, (void*)(intptr_t)i);
+        lv_obj_add_event_cb(b, folder_item_long_cb, LV_EVENT_LONG_PRESSED, (void*)(intptr_t)i);
     }
 }
 
-void ui_init(void) {
-    lv_obj_t* scr = lv_scr_act();
-    lv_obj_clean(scr);
-    lv_obj_set_style_bg_color(scr, lv_color_hex(0x121212), LV_PART_MAIN);
+// =============================================================================
+// ARTISTS / ALBUMS tabs
+// =============================================================================
+static void artist_click_cb(lv_event_t* e) {
+    const char* name = (const char*)lv_event_get_user_data(e);
+    s_group_n = media_library_by_artist(name, s_group_idx, LIB_MAX_TRACKS);
+    open_group_modal(name, s_group_idx, s_group_n);
+}
 
-    // ==========================================
-    // 1. TOP HEADER BAR
-    // ==========================================
-    lv_obj_t* header = lv_obj_create(scr);
-    lv_obj_set_size(header, LV_PCT(100), 38);
-    lv_obj_align(header, LV_ALIGN_TOP_MID, 0, 0);
-    lv_obj_set_style_bg_color(header, lv_color_hex(0x1E1E1E), LV_PART_MAIN);
-    lv_obj_set_style_border_side(header, LV_BORDER_SIDE_BOTTOM, LV_PART_MAIN);
-    lv_obj_set_style_border_color(header, lv_color_hex(0x2D2D2D), LV_PART_MAIN);
-    lv_obj_set_style_border_width(header, 1, LV_PART_MAIN);
-    lv_obj_set_style_pad_all(header, 6, LV_PART_MAIN);
-    lv_obj_clear_flag(header, LV_OBJ_FLAG_SCROLLABLE);
+static void artist_long_cb(lv_event_t* e) {
+    const char* name = (const char*)lv_event_get_user_data(e);
+    int n = media_library_by_artist(name, s_group_idx, LIB_MAX_TRACKS);
+    for (int i = 0; i < n; i++) {
+        if (s_cb.add_track) s_cb.add_track(s_group_idx[i]);
+    }
+    ui_toast("Artist added to playlist");
+}
 
-    s_lbl_title = lv_label_create(header);
-    lv_label_set_text(s_lbl_title, LV_SYMBOL_VIDEO " ESP32-S3 Video Player");
-    lv_obj_set_style_text_color(s_lbl_title, lv_color_hex(0x00E5FF), LV_PART_MAIN);
-    lv_obj_set_style_text_font(s_lbl_title, &lv_font_montserrat_14, LV_PART_MAIN);
-    lv_obj_align(s_lbl_title, LV_ALIGN_LEFT_MID, 6, 0);
+static void album_click_cb(lv_event_t* e) {
+    const char* name = (const char*)lv_event_get_user_data(e);
+    s_group_n = media_library_by_album(name, s_group_idx, LIB_MAX_TRACKS);
+    open_group_modal(name, s_group_idx, s_group_n);
+}
 
-    s_lbl_status = lv_label_create(header);
-    lv_label_set_text(s_lbl_status, LV_SYMBOL_SD_CARD " Ready");
-    lv_obj_set_style_text_color(s_lbl_status, lv_color_hex(0x888888), LV_PART_MAIN);
-    lv_obj_set_style_text_font(s_lbl_status, &lv_font_montserrat_12, LV_PART_MAIN);
-    lv_obj_align(s_lbl_status, LV_ALIGN_RIGHT_MID, -6, 0);
+static void album_long_cb(lv_event_t* e) {
+    const char* name = (const char*)lv_event_get_user_data(e);
+    int n = media_library_by_album(name, s_group_idx, LIB_MAX_TRACKS);
+    for (int i = 0; i < n; i++) {
+        if (s_cb.add_track) s_cb.add_track(s_group_idx[i]);
+    }
+    ui_toast("Album added to playlist");
+}
 
-    // ==========================================
-    // 2. CENTER VIDEO VIEWPORT
-    // ==========================================
-    s_video_viewport = lv_obj_create(scr);
-    lv_obj_set_size(s_video_viewport, LV_PCT(96), LV_PCT(62));
-    lv_obj_align(s_video_viewport, LV_ALIGN_CENTER, 0, -12);
-    lv_obj_set_style_bg_color(s_video_viewport, lv_color_hex(0x000000), LV_PART_MAIN);
-    lv_obj_set_style_border_color(s_video_viewport, lv_color_hex(0x2A2A2A), LV_PART_MAIN);
-    lv_obj_set_style_border_width(s_video_viewport, 2, LV_PART_MAIN);
-    lv_obj_set_style_radius(s_video_viewport, 10, LV_PART_MAIN);
-    lv_obj_clear_flag(s_video_viewport, LV_OBJ_FLAG_SCROLLABLE);
+static void refresh_artists(void) {
+    if (!s_list_artists) return;
+    lv_obj_clean(s_list_artists);
 
-    // Inline media browser living inside the viewport (replaces the old placeholder)
-    s_file_list = lv_list_create(s_video_viewport);
-    lv_obj_set_size(s_file_list, LV_PCT(100), LV_PCT(100));
-    lv_obj_center(s_file_list);
-    lv_obj_set_style_bg_color(s_file_list, lv_color_hex(0x000000), LV_PART_MAIN);
-    lv_obj_set_style_border_width(s_file_list, 0, LV_PART_MAIN);
-    lv_obj_set_style_radius(s_file_list, 8, LV_PART_MAIN);
-    lv_obj_set_style_pad_all(s_file_list, 2, LV_PART_MAIN);
+    int n = media_library_artists(s_artist_names, LIB_MAX_GROUPS);
+    if (n == 0) {
+        lv_obj_t* b = lv_list_add_btn(s_list_artists, LV_SYMBOL_FILE, " No tracks indexed");
+        lv_obj_set_style_text_color(b, lv_color_hex(C_DIM), LV_PART_MAIN);
+        return;
+    }
 
-    // ==========================================
-    // 3. BOTTOM CONTROL DOCK
-    // ==========================================
-    lv_obj_t* footer = lv_obj_create(scr);
-    lv_obj_set_size(footer, LV_PCT(100), 80);
-    lv_obj_align(footer, LV_ALIGN_BOTTOM_MID, 0, 0);
-    lv_obj_set_style_bg_color(footer, lv_color_hex(0x181818), LV_PART_MAIN);
-    lv_obj_set_style_border_side(footer, LV_BORDER_SIDE_TOP, LV_PART_MAIN);
-    lv_obj_set_style_border_color(footer, lv_color_hex(0x2D2D2D), LV_PART_MAIN);
-    lv_obj_set_style_border_width(footer, 1, LV_PART_MAIN);
-    lv_obj_set_style_pad_all(footer, 6, LV_PART_MAIN);
-    lv_obj_clear_flag(footer, LV_OBJ_FLAG_SCROLLABLE);
+    for (int i = 0; i < n; i++) {
+        lv_obj_t* b = lv_list_add_btn(s_list_artists, LV_SYMBOL_AUDIO, s_artist_names[i]);
+        lv_obj_set_style_text_color(b, lv_color_hex(C_TEXT), LV_PART_MAIN);
+        lv_obj_add_event_cb(b, artist_click_cb, LV_EVENT_CLICKED, (void*)s_artist_names[i]);
+        lv_obj_add_event_cb(b, artist_long_cb, LV_EVENT_LONG_PRESSED, (void*)s_artist_names[i]);
+    }
+}
 
-    // Progress bar / scrubber
-    s_slider_progress = lv_slider_create(footer);
-    lv_obj_set_size(s_slider_progress, LV_PCT(70), 10);
-    lv_obj_align(s_slider_progress, LV_ALIGN_TOP_LEFT, 10, 6);
-    lv_slider_set_range(s_slider_progress, 0, 1000);
-    lv_obj_set_style_bg_color(s_slider_progress, lv_color_hex(0x00E5FF), LV_PART_INDICATOR);
-    lv_obj_set_style_bg_color(s_slider_progress, lv_color_hex(0xFFFFFF), LV_PART_KNOB);
-    lv_obj_add_event_cb(s_slider_progress, slider_progress_event_cb, LV_EVENT_ALL, NULL);
+static void refresh_albums(void) {
+    if (!s_list_albums) return;
+    lv_obj_clean(s_list_albums);
 
-    s_lbl_time = lv_label_create(footer);
-    lv_label_set_text(s_lbl_time, "00:00 / 00:00");
-    lv_obj_set_style_text_color(s_lbl_time, lv_color_hex(0xAAAAAA), LV_PART_MAIN);
-    lv_obj_set_style_text_font(s_lbl_time, &lv_font_montserrat_12, LV_PART_MAIN);
-    lv_obj_align_to(s_lbl_time, s_slider_progress, LV_ALIGN_OUT_RIGHT_MID, 12, 0);
+    int n = media_library_albums(s_album_names, LIB_MAX_GROUPS);
+    if (n == 0) {
+        lv_obj_t* b = lv_list_add_btn(s_list_albums, LV_SYMBOL_FILE, " No albums indexed");
+        lv_obj_set_style_text_color(b, lv_color_hex(C_DIM), LV_PART_MAIN);
+        return;
+    }
 
-    // Play / Pause Button
-    s_btn_play = lv_btn_create(footer);
-    lv_obj_set_size(s_btn_play, 44, 40);
-    lv_obj_align(s_btn_play, LV_ALIGN_BOTTOM_MID, 0, -4);
-    lv_obj_set_style_bg_color(s_btn_play, lv_color_hex(0x00E5FF), LV_PART_MAIN);
-    lv_obj_set_style_radius(s_btn_play, 20, LV_PART_MAIN);
-    lv_obj_add_event_cb(s_btn_play, btn_play_event_cb, LV_EVENT_CLICKED, NULL);
+    for (int i = 0; i < n; i++) {
+        lv_obj_t* b = lv_list_add_btn(s_list_albums, LV_SYMBOL_DIRECTORY, s_album_names[i]);
+        lv_obj_set_style_text_color(b, lv_color_hex(C_TEXT), LV_PART_MAIN);
+        lv_obj_add_event_cb(b, album_click_cb, LV_EVENT_CLICKED, (void*)s_album_names[i]);
+        lv_obj_add_event_cb(b, album_long_cb, LV_EVENT_LONG_PRESSED, (void*)s_album_names[i]);
+    }
+}
 
-    s_lbl_play_icon = lv_label_create(s_btn_play);
+// =============================================================================
+// PLAYLIST tab
+// =============================================================================
+static void playlist_click_cb(lv_event_t* e) {
+    int pos = (int)(intptr_t)lv_event_get_user_data(e);
+    int lib = playlist_at(pos);
+    if (lib >= 0 && s_cb.play_track) s_cb.play_track(lib);
+}
+
+static void playlist_long_cb(lv_event_t* e) {
+    int pos = (int)(intptr_t)lv_event_get_user_data(e);
+    if (playlist_remove_at(pos)) {
+        ui_toast("Removed from playlist");
+        ui_refresh_music();
+    }
+}
+
+static void playlist_clear_cb(lv_event_t* e) {
+    (void)e;
+    playlist_clear();
+    ui_toast("Playlist cleared");
+    ui_refresh_music();
+}
+
+static void refresh_playlist(void) {
+    if (!s_list_playlist) return;
+    lv_obj_clean(s_list_playlist);
+
+    int n = playlist_count();
+    if (n == 0) {
+        lv_obj_t* b = lv_list_add_btn(s_list_playlist, LV_SYMBOL_LIST,
+                                      " Playlist empty - long press a song or folder");
+        lv_obj_set_style_text_color(b, lv_color_hex(C_DIM), LV_PART_MAIN);
+        return;
+    }
+
+    for (int i = 0; i < n; i++) {
+        const track_t* t = media_library_track(playlist_at(i));
+        if (!t) continue;
+        char buf[96];
+        snprintf(buf, sizeof(buf), " %d. %s", i + 1, t->title);
+        lv_obj_t* b = lv_list_add_btn(s_list_playlist, LV_SYMBOL_AUDIO, buf);
+        lv_obj_set_style_text_color(b, lv_color_hex(C_TEXT), LV_PART_MAIN);
+        lv_obj_add_event_cb(b, playlist_click_cb, LV_EVENT_CLICKED, (void*)(intptr_t)i);
+        lv_obj_add_event_cb(b, playlist_long_cb, LV_EVENT_LONG_PRESSED, (void*)(intptr_t)i);
+    }
+}
+
+// =============================================================================
+// IMAGES
+// =============================================================================
+static void viewer_close_cb(lv_event_t* e) {
+    (void)e;
+    if (s_viewer) {
+        lv_obj_del(s_viewer);
+        s_viewer = NULL;
+    }
+    lv_obj_invalidate(lv_scr_act());
+}
+
+static void image_click_cb(lv_event_t* e) {
+    int i = (int)(intptr_t)lv_event_get_user_data(e);
+    if (i < 0 || i >= s_img_count) return;
+
+    modal_close();
+
+    // Full screen viewer
+    if (s_viewer) viewer_close_cb(NULL);
+
+    s_viewer = lv_obj_create(lv_scr_act());
+    lv_obj_set_size(s_viewer, LV_PCT(100), LV_PCT(100));
+    lv_obj_set_style_bg_color(s_viewer, lv_color_hex(0x000000), LV_PART_MAIN);
+    lv_obj_set_style_border_width(s_viewer, 0, LV_PART_MAIN);
+    lv_obj_set_style_radius(s_viewer, 0, LV_PART_MAIN);
+    lv_obj_clear_flag(s_viewer, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(s_viewer, viewer_close_cb, LV_EVENT_CLICKED, NULL);
+
+    lv_refr_now(NULL);
+
+    bool ok = false;
+    const char* p = s_img_items[i].full_path;
+    const char* dot = strrchr(s_img_items[i].filename, '.');
+
+    if (dot && (strcasecmp(dot, ".jpg") == 0 || strcasecmp(dot, ".jpeg") == 0)) {
+        ok = get_display().drawJpgFile(SD_MMC, p, 0, 0, 480, 320, 0, 0, 1.0f);
+    } else if (dot && strcasecmp(dot, ".png") == 0) {
+        ok = get_display().drawPngFile(SD_MMC, p, 0, 0, 480, 320, 0, 0, 1.0f);
+    } else if (dot && strcasecmp(dot, ".bmp") == 0) {
+        ok = get_display().drawBmpFile(SD_MMC, p, 0, 0, 480, 320, 0, 0, 1.0f);
+    }
+
+    if (!ok) {
+        lv_obj_t* l = lv_label_create(s_viewer);
+        lv_label_set_text(l, "Cannot render this image\n(format not supported)");
+        lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
+        lv_obj_set_style_text_color(l, lv_color_hex(C_WARN), LV_PART_MAIN);
+        lv_obj_center(l);
+    } else {
+        lv_obj_t* hint = lv_label_create(s_viewer);
+        lv_label_set_text(hint, LV_SYMBOL_CLOSE);
+        lv_obj_set_style_text_color(hint, lv_color_hex(0xFFFFFF), LV_PART_MAIN);
+        lv_obj_align(hint, LV_ALIGN_TOP_RIGHT, -8, 8);
+        lv_obj_set_style_bg_color(hint, lv_color_hex(0x000000), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(hint, LV_OPA_40, LV_PART_MAIN);
+        lv_obj_set_style_pad_all(hint, 4, LV_PART_MAIN);
+    }
+}
+
+// =============================================================================
+// Settings + transport callbacks
+// =============================================================================
+static void back_to_home_cb(lv_event_t* e) {
+    (void)e;
+    modal_close();
+    set_screen(UI_MODE_HOME);
+}
+
+static void home_music_cb(lv_event_t* e) {
+    (void)e;
+    set_screen(UI_MODE_MUSIC);
+    ui_refresh_music();
+}
+
+static void home_images_cb(lv_event_t* e) {
+    (void)e;
+    set_screen(UI_MODE_IMAGES);
+}
+
+static void home_settings_cb(lv_event_t* e) {
+    (void)e;
+    set_screen(UI_MODE_SETTINGS);
+    if (s_lbl_card) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "%llu MB used of %llu MB",
+                 (unsigned long long)sd_card_get_used_mb(),
+                 (unsigned long long)sd_card_get_total_mb());
+        lv_label_set_text(s_lbl_card, buf);
+    }
+}
+
+static void transport_cb(lv_event_t* e) {
+    int action = (int)(intptr_t)lv_event_get_user_data(e);
+    if (s_cb.transport) s_cb.transport(action);
+}
+
+static void volume_slider_cb(lv_event_t* e) {
+    lv_obj_t* s = lv_event_get_target(e);
+    uint8_t v = (uint8_t)lv_slider_get_value(s);
+    if (s_cb.volume) s_cb.volume(v);
+}
+
+static void bright_slider_cb(lv_event_t* e) {
+    lv_obj_t* s = lv_event_get_target(e);
+    uint8_t v = (uint8_t)lv_slider_get_value(s);
+    if (s_cb.brightness) s_cb.brightness(v);
+}
+
+static void rescan_cb(lv_event_t* e) {
+    (void)e;
+    if (s_cb.rescan) s_cb.rescan();
+    ui_toast("Rescanned SD card");
+    ui_refresh_music();
+}
+
+static void playlist_btn_cb(lv_event_t* e) {
+    (void)e;
+    lv_obj_t* list = NULL;
+    modal_create("Current Playlist", &list);
+    if (!list) return;
+
+    int n = playlist_count();
+    if (n == 0) {
+        lv_obj_t* b = lv_list_add_btn(list, LV_SYMBOL_LIST, " Playlist empty");
+        lv_obj_set_style_text_color(b, lv_color_hex(C_DIM), LV_PART_MAIN);
+        return;
+    }
+    for (int i = 0; i < n; i++) {
+        const track_t* t = media_library_track(playlist_at(i));
+        if (!t) continue;
+        char buf[96];
+        snprintf(buf, sizeof(buf), " %d. %s", i + 1, t->title);
+        lv_obj_t* b = lv_list_add_btn(list, LV_SYMBOL_AUDIO, buf);
+        lv_obj_set_style_text_color(b, lv_color_hex(C_TEXT), LV_PART_MAIN);
+        lv_obj_add_event_cb(b, playlist_click_cb, LV_EVENT_CLICKED, (void*)(intptr_t)i);
+        lv_obj_add_event_cb(b, playlist_long_cb, LV_EVENT_LONG_PRESSED, (void*)(intptr_t)i);
+    }
+}
+
+// =============================================================================
+// Screen builders
+// =============================================================================
+static void build_home(void) {
+    s_home = mk_screen(lv_scr_act());
+
+    lv_obj_t* title = lv_label_create(s_home);
+    lv_label_set_text(title, "ESP32-S3  Media Player");
+    lv_obj_set_style_text_color(title, lv_color_hex(C_ACCENT), LV_PART_MAIN);
+    lv_obj_set_style_text_font(title, &lv_font_montserrat_20, LV_PART_MAIN);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 14);
+
+    const char* names[3] = { "Music", "Images", "Settings" };
+    const char* syms[3]  = { LV_SYMBOL_AUDIO, LV_SYMBOL_IMAGE, LV_SYMBOL_SETTINGS };
+    lv_event_cb_t cbs[3] = { home_music_cb, home_images_cb, home_settings_cb };
+
+    for (int i = 0; i < 3; i++) {
+        lv_obj_t* b = lv_btn_create(s_home);
+        lv_obj_set_size(b, 300, 62);
+        lv_obj_align(b, LV_ALIGN_TOP_MID, 0, 56 + i * 74);
+        lv_obj_set_style_radius(b, 14, LV_PART_MAIN);
+        lv_obj_set_style_bg_color(b, lv_color_hex(C_BAR), LV_PART_MAIN);
+        lv_obj_set_style_border_color(b, lv_color_hex(C_ACCENT), LV_PART_MAIN);
+        lv_obj_set_style_border_width(b, 1, LV_PART_MAIN);
+        lv_obj_add_event_cb(b, cbs[i], LV_EVENT_CLICKED, NULL);
+
+        lv_obj_t* l = lv_label_create(b);
+        lv_label_set_text_fmt(l, "%s  %s", syms[i], names[i]);
+        lv_obj_set_style_text_color(l, lv_color_hex(C_TEXT), LV_PART_MAIN);
+        lv_obj_set_style_text_font(l, &lv_font_montserrat_16, LV_PART_MAIN);
+        lv_obj_center(l);
+    }
+}
+
+static void build_music(void) {
+    s_music = mk_screen(lv_scr_act());
+
+    // ---- Top bar ----
+    lv_obj_t* top = mk_bar(s_music, 36, C_BAR);
+    lv_obj_align(top, LV_ALIGN_TOP_MID, 0, 0);
+
+    lv_obj_t* back = mk_icon_btn(top, LV_SYMBOL_LEFT, 26, back_to_home_cb, NULL);
+    lv_obj_align(back, LV_ALIGN_LEFT_MID, 0, 0);
+
+    lv_obj_t* tt = lv_label_create(top);
+    lv_label_set_text(tt, LV_SYMBOL_AUDIO " Music");
+    lv_obj_set_style_text_color(tt, lv_color_hex(C_ACCENT), LV_PART_MAIN);
+    lv_obj_align(tt, LV_ALIGN_LEFT_MID, 34, 0);
+
+    s_lbl_toast = lv_label_create(top);
+    lv_label_set_text(s_lbl_toast, "");
+    lv_obj_set_style_text_color(s_lbl_toast, lv_color_hex(C_DIM), LV_PART_MAIN);
+    lv_obj_set_style_text_font(s_lbl_toast, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_align(s_lbl_toast, LV_ALIGN_RIGHT_MID, -4, 0);
+
+    // ---- Tabs ----
+    s_tabview = lv_tabview_create(s_music, LV_DIR_TOP, 30);
+    lv_obj_set_size(s_tabview, LV_PCT(100), 320 - 36 - 64);
+    lv_obj_align(s_tabview, LV_ALIGN_TOP_MID, 0, 36);
+    lv_obj_set_style_bg_color(s_tabview, lv_color_hex(C_BG), LV_PART_MAIN);
+
+    lv_obj_t* page;
+
+    page = lv_tabview_add_tab(s_tabview, "Folders");
+    s_lbl_path = lv_label_create(page);
+    lv_label_set_text(s_lbl_path, "/");
+    lv_obj_set_style_text_color(s_lbl_path, lv_color_hex(C_DIM), LV_PART_MAIN);
+    lv_obj_set_style_text_font(s_lbl_path, &lv_font_montserrat_12, LV_PART_MAIN);
+    s_list_folders = lv_list_create(page);
+    lv_obj_set_size(s_list_folders, LV_PCT(100), LV_PCT(88));
+    lv_obj_align(s_list_folders, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_obj_set_style_bg_color(s_list_folders, lv_color_hex(C_BG), LV_PART_MAIN);
+    lv_obj_set_style_border_width(s_list_folders, 0, LV_PART_MAIN);
+
+    page = lv_tabview_add_tab(s_tabview, "Artists");
+    s_list_artists = lv_list_create(page);
+    lv_obj_set_size(s_list_artists, LV_PCT(100), LV_PCT(100));
+    lv_obj_set_style_bg_color(s_list_artists, lv_color_hex(C_BG), LV_PART_MAIN);
+    lv_obj_set_style_border_width(s_list_artists, 0, LV_PART_MAIN);
+
+    page = lv_tabview_add_tab(s_tabview, "Albums");
+    s_list_albums = lv_list_create(page);
+    lv_obj_set_size(s_list_albums, LV_PCT(100), LV_PCT(100));
+    lv_obj_set_style_bg_color(s_list_albums, lv_color_hex(C_BG), LV_PART_MAIN);
+    lv_obj_set_style_border_width(s_list_albums, 0, LV_PART_MAIN);
+
+    page = lv_tabview_add_tab(s_tabview, "Playlist");
+    lv_obj_t* clr = lv_btn_create(page);
+    lv_obj_set_size(clr, 92, 26);
+    lv_obj_align(clr, LV_ALIGN_TOP_RIGHT, 0, 0);
+    lv_obj_set_style_radius(clr, 8, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(clr, lv_color_hex(0x662233), LV_PART_MAIN);
+    lv_obj_add_event_cb(clr, playlist_clear_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t* cl = lv_label_create(clr);
+    lv_label_set_text(cl, LV_SYMBOL_TRASH " Clear");
+    lv_obj_set_style_text_font(cl, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_center(cl);
+
+    s_list_playlist = lv_list_create(page);
+    lv_obj_set_size(s_list_playlist, LV_PCT(100), LV_PCT(84));
+    lv_obj_align(s_list_playlist, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_obj_set_style_bg_color(s_list_playlist, lv_color_hex(C_BG), LV_PART_MAIN);
+    lv_obj_set_style_border_width(s_list_playlist, 0, LV_PART_MAIN);
+
+    // ---- Fixed mini player bar ----
+    lv_obj_t* mini = mk_bar(s_music, 64, C_BAR);
+    lv_obj_align(mini, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_obj_set_style_border_side(mini, LV_BORDER_SIDE_TOP, LV_PART_MAIN);
+    lv_obj_set_style_border_color(mini, lv_color_hex(0x30303C), LV_PART_MAIN);
+    lv_obj_set_style_border_width(mini, 1, LV_PART_MAIN);
+
+    lv_obj_t* prev = mk_icon_btn(mini, LV_SYMBOL_PREV, 34, transport_cb, (void*)(intptr_t)UI_ACTION_PREV);
+    lv_obj_align(prev, LV_ALIGN_LEFT_MID, 0, 0);
+
+    lv_obj_t* play = mk_icon_btn(mini, "", 44, transport_cb, (void*)(intptr_t)UI_ACTION_PLAY_PAUSE);
+    lv_obj_align(play, LV_ALIGN_LEFT_MID, 38, 0);
+    lv_obj_set_style_bg_color(play, lv_color_hex(C_ACCENT), LV_PART_MAIN);
+    s_lbl_play_icon = lv_label_create(play);
     lv_label_set_text(s_lbl_play_icon, LV_SYMBOL_PLAY);
     lv_obj_set_style_text_color(s_lbl_play_icon, lv_color_hex(0x000000), LV_PART_MAIN);
     lv_obj_center(s_lbl_play_icon);
 
-    // Files Button (SD Card Browser)
-    lv_obj_t* btn_files = lv_btn_create(footer);
-    lv_obj_set_size(btn_files, 40, 40);
-    lv_obj_align_to(btn_files, s_btn_play, LV_ALIGN_OUT_LEFT_MID, -24, 0);
-    lv_obj_set_style_bg_color(btn_files, lv_color_hex(0x2A2A2A), LV_PART_MAIN);
-    lv_obj_set_style_radius(btn_files, 20, LV_PART_MAIN);
-    lv_obj_add_event_cb(btn_files, btn_files_event_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t* next = mk_icon_btn(mini, LV_SYMBOL_NEXT, 34, transport_cb, (void*)(intptr_t)UI_ACTION_NEXT);
+    lv_obj_align(next, LV_ALIGN_LEFT_MID, 86, 0);
 
-    lv_obj_t* lbl_files = lv_label_create(btn_files);
-    lv_label_set_text(lbl_files, LV_SYMBOL_DIRECTORY);
-    lv_obj_center(lbl_files);
+    s_mini_title = lv_label_create(mini);
+    lv_label_set_text(s_mini_title, "Nothing playing");
+    lv_label_set_long_mode(s_mini_title, LV_LABEL_LONG_SCROLL_CIRCULAR);
+    lv_obj_set_width(s_mini_title, 150);
+    lv_obj_set_style_text_color(s_mini_title, lv_color_hex(C_TEXT), LV_PART_MAIN);
+    lv_obj_set_style_text_font(s_mini_title, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_align(s_mini_title, LV_ALIGN_LEFT_MID, 126, -9);
 
-    // Volume Slider & Icon
-    lv_obj_t* lbl_vol = lv_label_create(footer);
-    lv_label_set_text(lbl_vol, LV_SYMBOL_VOLUME_MAX);
-    lv_obj_set_style_text_color(lbl_vol, lv_color_hex(0xAAAAAA), LV_PART_MAIN);
-    lv_obj_align_to(lbl_vol, s_btn_play, LV_ALIGN_OUT_RIGHT_MID, 20, 0);
+    s_mini_sub = lv_label_create(mini);
+    lv_label_set_text(s_mini_sub, "");
+    lv_obj_set_style_text_color(s_mini_sub, lv_color_hex(C_DIM), LV_PART_MAIN);
+    lv_obj_set_style_text_font(s_mini_sub, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_align(s_mini_sub, LV_ALIGN_LEFT_MID, 126, 9);
 
-    s_slider_volume = lv_slider_create(footer);
-    lv_obj_set_size(s_slider_volume, 70, 8);
-    lv_obj_align_to(s_slider_volume, lbl_vol, LV_ALIGN_OUT_RIGHT_MID, 8, 0);
-    lv_slider_set_range(s_slider_volume, 0, 100);
-    lv_slider_set_value(s_slider_volume, 80, LV_ANIM_OFF);
-    lv_obj_set_style_bg_color(s_slider_volume, lv_color_hex(0x00E5FF), LV_PART_INDICATOR);
-    lv_obj_add_event_cb(s_slider_volume, slider_volume_event_cb, LV_EVENT_VALUE_CHANGED, NULL);
+    s_slider_vol = lv_slider_create(mini);
+    lv_obj_set_size(s_slider_vol, 74, 8);
+    lv_obj_align(s_slider_vol, LV_ALIGN_LEFT_MID, 284, 0);
+    lv_slider_set_range(s_slider_vol, 0, 100);
+    lv_slider_set_value(s_slider_vol, mp3_player_get_volume(), LV_ANIM_OFF);
+    lv_obj_set_style_bg_color(s_slider_vol, lv_color_hex(C_ACCENT), LV_PART_INDICATOR);
+    lv_obj_add_event_cb(s_slider_vol, volume_slider_cb, LV_EVENT_VALUE_CHANGED, NULL);
+
+    lv_obj_t* vicon = lv_label_create(mini);
+    lv_label_set_text(vicon, LV_SYMBOL_VOLUME_MAX);
+    lv_obj_set_style_text_color(vicon, lv_color_hex(C_DIM), LV_PART_MAIN);
+    lv_obj_align(vicon, LV_ALIGN_LEFT_MID, 262, 0);
+
+    lv_obj_t* pl = mk_icon_btn(mini, LV_SYMBOL_LIST, 38, playlist_btn_cb, NULL);
+    lv_obj_align(pl, LV_ALIGN_RIGHT_MID, 0, 0);
+    lv_obj_set_style_bg_color(pl, lv_color_hex(0x2C3A44), LV_PART_MAIN);
 }
 
-void ui_set_playback_state(bool is_playing) {
-    s_is_playing = is_playing;
+static void build_images(void) {
+    s_images = mk_screen(lv_scr_act());
+
+    lv_obj_t* top = mk_bar(s_images, 36, C_BAR);
+    lv_obj_align(top, LV_ALIGN_TOP_MID, 0, 0);
+
+    lv_obj_t* back = mk_icon_btn(top, LV_SYMBOL_LEFT, 26, back_to_home_cb, NULL);
+    lv_obj_align(back, LV_ALIGN_LEFT_MID, 0, 0);
+
+    lv_obj_t* tt = lv_label_create(top);
+    lv_label_set_text(tt, LV_SYMBOL_IMAGE " Images");
+    lv_obj_set_style_text_color(tt, lv_color_hex(C_ACCENT), LV_PART_MAIN);
+    lv_obj_align(tt, LV_ALIGN_LEFT_MID, 34, 0);
+
+    lv_obj_t* list = lv_list_create(s_images);
+    lv_obj_set_size(list, LV_PCT(100), LV_PCT(84));
+    lv_obj_align(list, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_obj_set_style_bg_color(list, lv_color_hex(C_BG), LV_PART_MAIN);
+    lv_obj_set_style_border_width(list, 0, LV_PART_MAIN);
+
+    s_img_count = sd_card_scan_files("/", s_img_items, MAX_MEDIA_FILES, SD_FILTER_IMAGE);
+    if (s_img_count == 0) {
+        lv_obj_t* b = lv_list_add_btn(list, LV_SYMBOL_FILE, " No images on card (.jpg / .bmp / .png)");
+        lv_obj_set_style_text_color(b, lv_color_hex(C_DIM), LV_PART_MAIN);
+        return;
+    }
+
+    for (int i = 0; i < s_img_count; i++) {
+        if (s_img_items[i].is_directory) continue;
+        char buf[96];
+        snprintf(buf, sizeof(buf), " %s   %lu KB", s_img_items[i].filename,
+                 (unsigned long)(s_img_items[i].size_bytes / 1024));
+        lv_obj_t* b = lv_list_add_btn(list, LV_SYMBOL_IMAGE, buf);
+        lv_obj_set_style_text_color(b, lv_color_hex(C_TEXT), LV_PART_MAIN);
+        lv_obj_add_event_cb(b, image_click_cb, LV_EVENT_CLICKED, (void*)(intptr_t)i);
+    }
+}
+
+static void build_settings(void) {
+    s_settings = mk_screen(lv_scr_act());
+
+    lv_obj_t* top = mk_bar(s_settings, 36, C_BAR);
+    lv_obj_align(top, LV_ALIGN_TOP_MID, 0, 0);
+
+    lv_obj_t* back = mk_icon_btn(top, LV_SYMBOL_LEFT, 26, back_to_home_cb, NULL);
+    lv_obj_align(back, LV_ALIGN_LEFT_MID, 0, 0);
+
+    lv_obj_t* tt = lv_label_create(top);
+    lv_label_set_text(tt, LV_SYMBOL_SETTINGS " Settings");
+    lv_obj_set_style_text_color(tt, lv_color_hex(C_ACCENT), LV_PART_MAIN);
+    lv_obj_align(tt, LV_ALIGN_LEFT_MID, 34, 0);
+
+    // Volume
+    lv_obj_t* lv1 = lv_label_create(s_settings);
+    lv_label_set_text(lv1, LV_SYMBOL_VOLUME_MAX "  Volume");
+    lv_obj_set_style_text_color(lv1, lv_color_hex(C_TEXT), LV_PART_MAIN);
+    lv_obj_align(lv1, LV_ALIGN_TOP_LEFT, 16, 56);
+
+    lv_obj_t* vs = lv_slider_create(s_settings);
+    lv_obj_set_size(vs, 300, 12);
+    lv_obj_align(vs, LV_ALIGN_TOP_LEFT, 150, 56);
+    lv_slider_set_range(vs, 0, 100);
+    lv_slider_set_value(vs, mp3_player_get_volume(), LV_ANIM_OFF);
+    lv_obj_set_style_bg_color(vs, lv_color_hex(C_ACCENT), LV_PART_INDICATOR);
+    lv_obj_add_event_cb(vs, volume_slider_cb, LV_EVENT_VALUE_CHANGED, NULL);
+
+    // Brightness
+    lv_obj_t* lv2 = lv_label_create(s_settings);
+    lv_label_set_text(lv2, "Brightness");
+    lv_obj_set_style_text_color(lv2, lv_color_hex(C_TEXT), LV_PART_MAIN);
+    lv_obj_align(lv2, LV_ALIGN_TOP_LEFT, 16, 96);
+
+    s_slider_bright = lv_slider_create(s_settings);
+    lv_obj_set_size(s_slider_bright, 300, 12);
+    lv_obj_align(s_slider_bright, LV_ALIGN_TOP_LEFT, 150, 96);
+    lv_slider_set_range(s_slider_bright, 10, 100);
+    lv_slider_set_value(s_slider_bright, 80, LV_ANIM_OFF);
+    lv_obj_set_style_bg_color(s_slider_bright, lv_color_hex(C_ACCENT), LV_PART_INDICATOR);
+    lv_obj_add_event_cb(s_slider_bright, bright_slider_cb, LV_EVENT_VALUE_CHANGED, NULL);
+
+    // Card info
+    lv_obj_t* lv3 = lv_label_create(s_settings);
+    lv_label_set_text(lv3, LV_SYMBOL_SD_CARD "  Card");
+    lv_obj_set_style_text_color(lv3, lv_color_hex(C_TEXT), LV_PART_MAIN);
+    lv_obj_align(lv3, LV_ALIGN_TOP_LEFT, 16, 136);
+
+    s_lbl_card = lv_label_create(s_settings);
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%llu MB used of %llu MB",
+             (unsigned long long)sd_card_get_used_mb(),
+             (unsigned long long)sd_card_get_total_mb());
+    lv_label_set_text(s_lbl_card, buf);
+    lv_obj_set_style_text_color(s_lbl_card, lv_color_hex(C_DIM), LV_PART_MAIN);
+    lv_obj_align(s_lbl_card, LV_ALIGN_TOP_LEFT, 150, 136);
+
+    // Rescan
+    lv_obj_t* rs = lv_btn_create(s_settings);
+    lv_obj_set_size(rs, 160, 38);
+    lv_obj_align(rs, LV_ALIGN_TOP_LEFT, 16, 176);
+    lv_obj_set_style_radius(rs, 10, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(rs, lv_color_hex(C_BAR2), LV_PART_MAIN);
+    lv_obj_add_event_cb(rs, rescan_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t* rl = lv_label_create(rs);
+    lv_label_set_text(rl, LV_SYMBOL_REFRESH "  Rescan card");
+    lv_obj_center(rl);
+
+    // About
+    lv_obj_t* about = lv_label_create(s_settings);
+    lv_label_set_text(about, "ESP32-S3 media player  ·  ES3C40P\nMP3 / WAV / FLAC audio  ·  JPEG / BMP images");
+    lv_obj_set_style_text_color(about, lv_color_hex(C_DIM), LV_PART_MAIN);
+    lv_obj_set_style_text_font(about, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_align(about, LV_ALIGN_BOTTOM_LEFT, 16, -14);
+}
+
+// =============================================================================
+// Public API
+// =============================================================================
+void ui_init(void) {
+    lv_obj_t* scr = lv_scr_act();
+    lv_obj_clean(scr);
+    lv_obj_set_style_bg_color(scr, lv_color_hex(C_BG), LV_PART_MAIN);
+
+    build_home();
+    build_music();
+    build_images();
+    build_settings();
+
+    set_screen(UI_MODE_HOME);
+}
+
+void ui_set_callbacks(const ui_callbacks_t* cb) {
+    if (cb) s_cb = *cb;
+}
+
+void ui_show_mode(ui_mode_t mode) {
+    set_screen(mode);
+}
+
+void ui_refresh_music(void) {
+    refresh_folders();
+    refresh_artists();
+    refresh_albums();
+    refresh_playlist();
+}
+
+void ui_set_now_playing(const char* title, const char* artist, bool playing, bool paused) {
+    if (artist) {
+        strncpy(s_cur_artist, artist, sizeof(s_cur_artist) - 1);
+        s_cur_artist[sizeof(s_cur_artist) - 1] = '\0';
+    }
+
+    if (s_mini_title) {
+        lv_label_set_text(s_mini_title, (title && title[0]) ? title : "Nothing playing");
+    }
+    if (s_mini_sub) {
+        char buf[96];
+        if (s_cur_artist[0]) snprintf(buf, sizeof(buf), "%s%s", s_cur_artist, paused ? "  ·  paused" : "");
+        else snprintf(buf, sizeof(buf), "%s", paused ? "paused" : "");
+        lv_label_set_text(s_mini_sub, buf);
+    }
     if (s_lbl_play_icon) {
-        lv_label_set_text(s_lbl_play_icon, is_playing ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
+        lv_label_set_text(s_lbl_play_icon, playing ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
     }
 }
 
-void ui_set_progress(uint32_t current_sec, uint32_t total_sec) {
-    s_total_duration = total_sec;
-    if (s_slider_progress && total_sec > 0) {
-        uint32_t val = (current_sec * 1000) / total_sec;
-        lv_slider_set_value(s_slider_progress, val, LV_ANIM_OFF);
+void ui_update_progress(void) {
+    if (!s_mini_sub) return;
+
+    uint32_t pos = mp3_player_position_sec();
+    uint32_t dur = mp3_player_duration_sec();
+    if (dur == 0) return;
+
+    char stamp_tail[24];
+    snprintf(stamp_tail, sizeof(stamp_tail), "%lu:%02lu / %lu:%02lu",
+             (unsigned long)(pos / 60), (unsigned long)(pos % 60),
+             (unsigned long)(dur / 60), (unsigned long)(dur % 60));
+
+    char buf[96];
+    if (s_cur_artist[0]) {
+        snprintf(buf, sizeof(buf), "%s  ·  %s", s_cur_artist, stamp_tail);
+    } else {
+        snprintf(buf, sizeof(buf), "%s", stamp_tail);
     }
-    if (s_lbl_time) {
-        char buf[32];
-        snprintf(buf, sizeof(buf), "%02u:%02u / %02u:%02u",
-                 (unsigned)(current_sec / 60), (unsigned)(current_sec % 60),
-                 (unsigned)(total_sec / 60), (unsigned)(total_sec % 60));
-        lv_label_set_text(s_lbl_time, buf);
+    lv_label_set_text(s_mini_sub, buf);
+}
+
+void ui_toast(const char* msg) {
+    if (s_lbl_toast && msg) {
+        lv_label_set_text(s_lbl_toast, msg);
     }
 }
 
-void ui_set_title(const char* title) {
-    if (s_lbl_title && title) {
-        char buf[64];
-        snprintf(buf, sizeof(buf), LV_SYMBOL_VIDEO " %s", title);
-        lv_label_set_text(s_lbl_title, buf);
-    }
-}
-
-void ui_set_status(const char* status) {
-    if (s_lbl_status && status) {
-        lv_label_set_text(s_lbl_status, status);
-    }
-}
-
-void ui_set_volume(uint8_t vol_percent) {
-    if (s_slider_volume) {
-        lv_slider_set_value(s_slider_volume, vol_percent > 100 ? 100 : vol_percent, LV_ANIM_OFF);
-    }
-}
-
-void ui_register_callbacks(ui_play_pause_cb_t play_cb,
-                           ui_seek_cb_t seek_cb,
-                           ui_volume_cb_t vol_cb,
-                           ui_file_open_cb_t file_cb) {
-    s_play_pause_cb = play_cb;
-    s_seek_cb = seek_cb;
-    s_volume_cb = vol_cb;
-    s_file_open_cb = file_cb;
+void ui_sync_volume(uint8_t pct) {
+    if (s_slider_vol) lv_slider_set_value(s_slider_vol, pct, LV_ANIM_OFF);
 }

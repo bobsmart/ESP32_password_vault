@@ -13,13 +13,12 @@ bool sd_card_init(void) {
 
     Serial.println("[SD] Initializing MicroSD in 4-bit SDIO mode...");
 
-    // Set 4-bit SDIO pins for ES3C40P
     if (!SD_MMC.setPins(SDIO_PIN_CLK, SDIO_PIN_CMD, SDIO_PIN_D0, SDIO_PIN_D1, SDIO_PIN_D2, SDIO_PIN_D3)) {
         Serial.println("[SD] ERROR: Failed to assign SDIO pins!");
         return false;
     }
 
-    // Mount point is "/sdcard". mode1bit = false (4-bit), format_if_mount_failed = false.
+    // Mount point "/sdcard". mode1bit = false (4-bit), format_if_mount_failed = false.
     if (!SD_MMC.begin("/sdcard", false, false, 40000)) {
         Serial.println("[SD] Mount Failed! Insert a FAT32 formatted MicroSD card and reset.");
         s_is_mounted = false;
@@ -32,11 +31,10 @@ bool sd_card_init(void) {
     else if (cardType == CARD_SD)   typeStr = "SDSC";
     else if (cardType == CARD_SDHC) typeStr = "SDHC/SDXC";
 
-    uint64_t totalMb = SD_MMC.totalBytes() / (1024ULL * 1024ULL);
-    uint64_t usedMb  = SD_MMC.usedBytes()  / (1024ULL * 1024ULL);
-
     Serial.printf("[SD] Card Type: %s | %llu MB total, %llu MB used\n",
-                  typeStr, (unsigned long long)totalMb, (unsigned long long)usedMb);
+                  typeStr,
+                  (unsigned long long)(SD_MMC.totalBytes() / (1024ULL * 1024ULL)),
+                  (unsigned long long)(SD_MMC.usedBytes()  / (1024ULL * 1024ULL)));
 
     s_is_mounted = true;
     return true;
@@ -64,24 +62,35 @@ uint64_t sd_card_get_used_mb(void) {
 }
 
 // =============================================================================
-// Scanning helpers
+// Helpers
 //
 // IMPORTANT: Paths given to SD_MMC.open() are RELATIVE TO THE MOUNT POINT.
-// FS::open() prepends the mount point ("/sdcard"), so the card root is "/"
-// and NOT "/sdcard" — passing "/sdcard" would look for "/sdcard/sdcard".
+// FS::open() prepends "/sdcard", so the card root is "/" and NOT "/sdcard".
 // =============================================================================
 
-static bool is_playable_media(const char* name) {
+static const char* ext_of(const char* name) {
     const char* dot = strrchr(name, '.');
-    if (!dot) return false;
-    return (strcasecmp(dot, ".mjpeg") == 0 ||
-            strcasecmp(dot, ".mjpg")  == 0 ||
-            strcasecmp(dot, ".avi")   == 0 ||
-            strcasecmp(dot, ".jpg")   == 0 ||
-            strcasecmp(dot, ".jpeg")  == 0);
+    return dot ? dot : "";
 }
 
-// Depending on core version File::name() may return "NAME.EXT" or "/dir/NAME.EXT"
+bool sd_path_is_audio(const char* name) {
+    const char* e = ext_of(name);
+    return (strcasecmp(e, ".mp3")  == 0 ||
+            strcasecmp(e, ".wav")  == 0 ||
+            strcasecmp(e, ".flac") == 0 ||
+            strcasecmp(e, ".aac")  == 0 ||
+            strcasecmp(e, ".m4a")  == 0);
+}
+
+bool sd_path_is_image(const char* name) {
+    const char* e = ext_of(name);
+    return (strcasecmp(e, ".jpg")  == 0 ||
+            strcasecmp(e, ".jpeg") == 0 ||
+            strcasecmp(e, ".png")  == 0 ||
+            strcasecmp(e, ".bmp")  == 0);
+}
+
+// File::name() may return "NAME.EXT" or "/dir/NAME.EXT"
 static const char* base_name(const char* p) {
     const char* slash = strrchr(p, '/');
     return slash ? slash + 1 : p;
@@ -95,78 +104,70 @@ static void make_path(char* out, size_t out_len, const char* dir, const char* na
     }
 }
 
-// Scan a single directory level; returns the updated entry count
-static int scan_dir(const char* dir, media_file_item_t* out_list, int count, int max_items) {
-    File root = SD_MMC.open(dir);
-    if (!root) {
-        Serial.printf("[SD] Could not open dir '%s'\n", dir);
-        return count;
+static bool matches_filter(const char* name, sd_filter_t filter) {
+    switch (filter) {
+        case SD_FILTER_AUDIO: return sd_path_is_audio(name);
+        case SD_FILTER_IMAGE: return sd_path_is_image(name);
+        default:              return sd_path_is_audio(name) || sd_path_is_image(name);
     }
-    if (!root.isDirectory()) {
-        root.close();
-        Serial.printf("[SD] '%s' is not a directory\n", dir);
-        return count;
-    }
-
-    File f = root.openNextFile();
-    while (f && count < max_items) {
-        const char* leaf = base_name(f.name());
-
-        if (f.isDirectory()) {
-            // List folders so the user can see structure (browsing is one level deep)
-            if (leaf[0] != '.') {
-                strncpy(out_list[count].filename, leaf, MAX_FILENAME_LEN - 1);
-                out_list[count].filename[MAX_FILENAME_LEN - 1] = '\0';
-                make_path(out_list[count].full_path, sizeof(out_list[count].full_path), dir, leaf);
-                out_list[count].size_bytes = 0;
-                out_list[count].is_directory = true;
-                count++;
-            }
-        } else if (leaf[0] != '.' && is_playable_media(leaf)) {
-            strncpy(out_list[count].filename, leaf, MAX_FILENAME_LEN - 1);
-            out_list[count].filename[MAX_FILENAME_LEN - 1] = '\0';
-            make_path(out_list[count].full_path, sizeof(out_list[count].full_path), dir, leaf);
-            out_list[count].size_bytes = f.size();
-            out_list[count].is_directory = false;
-            Serial.printf("[SD]   + %s (%lu KB)\n",
-                          out_list[count].full_path,
-                          (unsigned long)(f.size() / 1024));
-            count++;
-        }
-        f = root.openNextFile();
-    }
-    root.close();
-    return count;
 }
 
-int sd_card_scan_media_files(const char* dir_path, media_file_item_t* out_list, int max_items) {
+int sd_card_scan_files(const char* dir_path, media_file_item_t* out_list,
+                       int max_items, sd_filter_t filter) {
     if (!s_is_mounted || !out_list || max_items <= 0) {
         return 0;
     }
 
     const char* dir = (dir_path && dir_path[0]) ? dir_path : "/";
 
-    int count = scan_dir(dir, out_list, 0, max_items);
-
-    // Also pull playable files out of immediate subdirectories (one level deep)
-    if (count < max_items) {
-        File root = SD_MMC.open(dir);
-        if (root && root.isDirectory()) {
-            File f = root.openNextFile();
-            while (f && count < max_items) {
-                const char* leaf = base_name(f.name());
-                if (f.isDirectory() && leaf[0] != '.') {
-                    char sub[96];
-                    make_path(sub, sizeof(sub), dir, leaf);
-                    count = scan_dir(sub, out_list, count, max_items);
-                }
-                f = root.openNextFile();
-            }
-            root.close();
-        }
+    File root = SD_MMC.open(dir);
+    if (!root) {
+        Serial.printf("[SD] Could not open dir '%s'\n", dir);
+        return 0;
+    }
+    if (!root.isDirectory()) {
+        root.close();
+        Serial.printf("[SD] '%s' is not a directory\n", dir);
+        return 0;
     }
 
-    Serial.printf("[SD] Found %d media entr%s in '%s'\n",
-                  count, (count == 1) ? "y" : "ies", dir);
+    int count = 0;
+
+    // Synthesised ".." entry so the UI can navigate up
+    if (strcmp(dir, "/") != 0 && count < max_items) {
+        strncpy(out_list[count].filename, "..", MAX_FILENAME_LEN - 1);
+        out_list[count].filename[MAX_FILENAME_LEN - 1] = '\0';
+        out_list[count].full_path[0] = '\0';
+        out_list[count].size_bytes = 0;
+        out_list[count].is_directory = true;
+        count++;
+    }
+
+    File f = root.openNextFile();
+    while (f && count < max_items) {
+        const char* leaf = base_name(f.name());
+
+        if (leaf[0] != '.') {
+            if (f.isDirectory()) {
+                strncpy(out_list[count].filename, leaf, MAX_FILENAME_LEN - 1);
+                out_list[count].filename[MAX_FILENAME_LEN - 1] = '\0';
+                make_path(out_list[count].full_path, sizeof(out_list[count].full_path), dir, leaf);
+                out_list[count].size_bytes = 0;
+                out_list[count].is_directory = true;
+                count++;
+            } else if (matches_filter(leaf, filter)) {
+                strncpy(out_list[count].filename, leaf, MAX_FILENAME_LEN - 1);
+                out_list[count].filename[MAX_FILENAME_LEN - 1] = '\0';
+                make_path(out_list[count].full_path, sizeof(out_list[count].full_path), dir, leaf);
+                out_list[count].size_bytes = f.size();
+                out_list[count].is_directory = false;
+                count++;
+            }
+        }
+        f = root.openNextFile();
+    }
+    root.close();
+
+    Serial.printf("[SD] '%s': %d entr%s\n", dir, count, (count == 1) ? "y" : "ies");
     return count;
 }
