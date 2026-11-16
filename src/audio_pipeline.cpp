@@ -9,7 +9,7 @@ static const char* TAG = "AudioPipeline";
 
 static i2s_chan_handle_t s_tx_chan = NULL;
 static bool s_is_ready = false;
-static uint8_t s_current_volume = 80;
+static uint8_t s_current_volume = 45; // Soft & pleasant default volume
 
 // =============================================================================
 // ES8311 Low-Level I2C Register Control
@@ -211,7 +211,8 @@ void audio_pipeline_play_tone(uint32_t freq_hz, uint32_t duration_ms) {
     while (samples_played < num_samples) {
         size_t chunk = (num_samples - samples_played > buf_samples) ? buf_samples : (num_samples - samples_played);
         for (size_t i = 0; i < chunk; i++) {
-            int16_t sample = (int16_t)(sin(phase) * 24000.0); // -24000 to +24000 audible amplitude
+            // Gentle, non-piercing volume level (4000 peak amplitude)
+            int16_t sample = (int16_t)(sin(phase) * 4000.0);
             buffer[i * 2]     = sample; // Left
             buffer[i * 2 + 1] = sample; // Right
             phase += phase_inc;
@@ -222,6 +223,83 @@ void audio_pipeline_play_tone(uint32_t freq_hz, uint32_t duration_ms) {
         audio_pipeline_write(buffer, bytes_to_write, 200);
         samples_played += chunk;
     }
+}
+
+void audio_pipeline_play_chime(uint32_t freq_hz, uint32_t duration_ms) {
+    if (!s_is_ready) return;
+
+    const uint32_t sample_rate = 44100;
+    const size_t num_samples = (sample_rate * duration_ms) / 1000;
+    const size_t buf_samples = 256;
+    int16_t buffer[buf_samples * 2]; // 16-bit Stereo (L, R)
+
+    double phase1 = 0.0;
+    double phase_inc1 = (2.0 * M_PI * freq_hz) / sample_rate;
+
+    // First bell overtone (octave + fifth shimmer)
+    double phase2 = 0.0;
+    double phase_inc2 = (2.0 * M_PI * (freq_hz * 2.76)) / sample_rate;
+
+    // High sparkle shimmer
+    double phase3 = 0.0;
+    double phase_inc3 = (2.0 * M_PI * (freq_hz * 5.40)) / sample_rate;
+
+    size_t samples_played = 0;
+
+    while (samples_played < num_samples) {
+        size_t chunk = (num_samples - samples_played > buf_samples) ? buf_samples : (num_samples - samples_played);
+
+        for (size_t i = 0; i < chunk; i++) {
+            size_t current_idx = samples_played + i;
+            double progress = (double)current_idx / (double)num_samples;
+
+            // Soft anti-click attack ramp over first 60 samples
+            double attack = (current_idx < 60) ? ((double)current_idx / 60.0) : 1.0;
+
+            // Exponential musical bell decay
+            double decay = exp(-3.8 * progress);
+            double envelope = attack * decay;
+
+            // Harmonic combination for a delicate metallic music-box chime
+            double wave = (sin(phase1) * 0.72) + (sin(phase2) * 0.22) + (sin(phase3) * 0.06);
+
+            // Peak amplitude ~4800 (soft, delicate, non-jarring)
+            int16_t sample = (int16_t)(wave * envelope * 4800.0);
+
+            buffer[i * 2]     = sample; // Left
+            buffer[i * 2 + 1] = sample; // Right
+
+            phase1 += phase_inc1;
+            if (phase1 >= 2.0 * M_PI) phase1 -= 2.0 * M_PI;
+
+            phase2 += phase_inc2;
+            if (phase2 >= 2.0 * M_PI) phase2 -= 2.0 * M_PI;
+
+            phase3 += phase_inc3;
+            if (phase3 >= 2.0 * M_PI) phase3 -= 2.0 * M_PI;
+        }
+
+        size_t bytes_to_write = chunk * 2 * sizeof(int16_t);
+        audio_pipeline_write(buffer, bytes_to_write, 200);
+        samples_played += chunk;
+    }
+}
+
+void audio_pipeline_play_jingle(void) {
+    if (!s_is_ready) return;
+
+    // Ascending, sparkling 4-note fairy chime arpeggio:
+    // E6 (1319 Hz) -> G6 (1568 Hz) -> B6 (1975 Hz) -> E7 (2637 Hz)
+    audio_pipeline_play_chime(1319, 100);
+    vTaskDelay(pdMS_TO_TICKS(15));
+
+    audio_pipeline_play_chime(1568, 100);
+    vTaskDelay(pdMS_TO_TICKS(15));
+
+    audio_pipeline_play_chime(1975, 120);
+    vTaskDelay(pdMS_TO_TICKS(20));
+
+    audio_pipeline_play_chime(2637, 320); // Long, ringing bell decay
 }
 
 bool audio_pipeline_is_ready(void) {

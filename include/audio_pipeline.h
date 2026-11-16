@@ -22,8 +22,14 @@ void audio_pipeline_set_mute(bool mute);
 // (blocks up to timeout_ms, returns number of bytes written)
 size_t audio_pipeline_write(const void* src, size_t size_bytes, uint32_t timeout_ms);
 
-// Generate and play a synthetic sine wave tone for hardware validation
+// Generate and play a synthetic sine wave tone
 void audio_pipeline_play_tone(uint32_t freq_hz, uint32_t duration_ms);
+
+// Play a soft, bell-like musical chime note with exponential decay envelope
+void audio_pipeline_play_chime(uint32_t freq_hz, uint32_t duration_ms);
+
+// Play a sparkling, multi-note music-box welcome jingle
+void audio_pipeline_play_jingle(void);
 
 // Check if audio pipeline is active
 bool audio_pipeline_is_ready(void);
