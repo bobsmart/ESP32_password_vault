@@ -183,5 +183,6 @@ void setup() {
 
 void loop() {
     lv_timer_handler();
+    video_player_ui_sync();   // marshals decoder-task progress into LVGL (UI thread only)
     delay(5);
 }

@@ -45,6 +45,11 @@ void video_player_seek(uint32_t target_sec);
 const video_player_info_t* video_player_get_info(void);
 bool video_player_is_playing(void);
 
+// Push engine progress into the LVGL widget tree.
+// MUST be called from the thread that owns LVGL (the Arduino loop task) —
+// never from the decoder FreeRTOS task, since LVGL is not thread-safe.
+void video_player_ui_sync(void);
+
 #ifdef __cplusplus
 }
 #endif

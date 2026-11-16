@@ -30,6 +30,8 @@ static uint8_t* s_frame_buf = NULL;
 static int s_draw_offset_x = 0;
 static int s_draw_offset_y = 0;
 static bool s_is_avi = false;
+static volatile bool s_progress_dirty = false;
+static int s_consecutive_failures = 0;
 
 // Find next JPEG frame bounded by 0xFF,0xD8 (SOI) and 0xFF,0xD9 (EOI)
 static int read_next_mjpeg_frame(File& file, uint8_t* buf, size_t max_size) {
@@ -127,14 +129,16 @@ static void video_decoder_task(void* param) {
                 // Decode & render directly via LovyanGFX's hardware SPI DMA pipeline
                 bool ok = get_display().drawJpg(s_frame_buf, frame_len, s_draw_offset_x, s_draw_offset_y);
                 if (ok) {
+                    s_consecutive_failures = 0;
                     s_info.current_frame++;
                     if (s_info.fps > 0) {
                         s_info.current_sec = s_info.current_frame / s_info.fps;
                     }
 
-                    // Update UI progress every 15 frames
+                    // NEVER touch LVGL from this task — just flag the UI task
+                    // (LVGL calls from a second task corrupt its heap and reboot)
                     if (s_info.current_frame % 15 == 0) {
-                        ui_set_progress(s_info.current_sec, s_info.duration_sec);
+                        s_progress_dirty = true;
                     }
                 }
 
@@ -149,11 +153,23 @@ static void video_decoder_task(void* param) {
                     vTaskDelay(pdMS_TO_TICKS(1)); // Yield
                 }
             } else {
-                // End of File reached: loop playback or pause
-                Serial.println("[VIDEO] End of video stream reached.");
-                s_video_file.seek(0);
-                s_info.current_frame = 0;
-                s_info.current_sec = 0;
+                // Decode/parse failed — guard against looping forever on a bad file
+                if (++s_consecutive_failures > 200) {
+                    Serial.println("[VIDEO] Too many consecutive bad frames — stopping.");
+                    s_info.state = VIDEO_STATE_ERROR;
+                    s_consecutive_failures = 0;
+                    continue;
+                }
+
+                // End of stream: rewind under the file mutex
+                if (xSemaphoreTake(s_file_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+                    if (s_video_file) s_video_file.seek(0);
+                    s_info.current_frame = 0;
+                    s_info.current_sec = 0;
+                    s_progress_dirty = true;
+                    xSemaphoreGive(s_file_mutex);
+                }
+                Serial.println("[VIDEO] End of video stream reached — restarting.");
                 vTaskDelay(pdMS_TO_TICKS(200));
             }
         } else {
@@ -195,7 +211,7 @@ bool video_player_init(void) {
     BaseType_t res = xTaskCreatePinnedToCore(
         video_decoder_task,
         "vid_dec_task",
-        8192,
+        16384,   // drawJpg needs generous stack
         NULL,
         5,
         &s_decoder_task_handle,
@@ -323,4 +339,13 @@ const video_player_info_t* video_player_get_info(void) {
 
 bool video_player_is_playing(void) {
     return (s_info.state == VIDEO_STATE_PLAYING);
+}
+
+// Called from the Arduino loop task (owner of LVGL) only.
+void video_player_ui_sync(void) {
+    if (!s_progress_dirty) {
+        return;
+    }
+    s_progress_dirty = false;
+    ui_set_progress(s_info.current_sec, s_info.duration_sec);
 }
