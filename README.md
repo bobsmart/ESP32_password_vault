@@ -71,7 +71,25 @@ Connect with any BLE scanner app (nRF Connect, LightBlue) and write to the comma
 | Audio | `.mp3`, `.wav`, `.flac`, `.aac`, `.m4a` |
 | Images | `.jpg`, `.jpeg`, `.png`, `.bmp` |
 
-SD card must be **FAT32** (MBR). Browsing paths are mount-relative (`/Music/song.mp3`).
+SD card must be **FAT32** (MBR). Expected layout:
+
+```
+/                      ← card root
+├── Music/             ← folder browser + library start here
+│   ├── Album A/
+│   │   ├── 01.mp3
+│   │   └── 02.mp3
+│   └── loose-track.mp3
+└── Images/            ← image browser starts here
+    ├── wallpaper.jpg
+    └── holiday/
+        └── beach.jpg
+```
+
+* Music browsing and the ID3 library index start at **`/Music`** (falling back to `/` when that folder is absent)
+* Images browsing starts at **`/Images`** (same fallback)
+* **Scanning is recursive**: the folder tab appends nested tracks (shown as `sub/file.mp3`), the library walks up to 6 levels, and the image list recursively collects photos under `/Images`
+
 
 ## Build & flash
 

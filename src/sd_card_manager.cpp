@@ -171,3 +171,70 @@ int sd_card_scan_files(const char* dir_path, media_file_item_t* out_list,
     Serial.printf("[SD] '%s': %d entr%s\n", dir, count, (count == 1) ? "y" : "ies");
     return count;
 }
+
+// Recursively collect files (directories are not returned)
+static int scan_deep_walk(const char* dir, media_file_item_t* out_list,
+                          int count, int max_items, sd_filter_t filter, int depth, int max_depth) {
+    if (depth > max_depth || count >= max_items) return count;
+
+    File root = SD_MMC.open(dir);
+    if (!root || !root.isDirectory()) return count;
+
+    File f = root.openNextFile();
+    while (f && count < max_items) {
+        const char* leaf = base_name(f.name());
+        if (leaf[0] != '.') {
+            char child[MAX_FILENAME_LEN + 16];
+            make_path(child, sizeof(child), dir, leaf);
+
+            if (f.isDirectory()) {
+                count = scan_deep_walk(child, out_list, count, max_items, filter, depth + 1, max_depth);
+            } else if (matches_filter(leaf, filter)) {
+                strncpy(out_list[count].filename, leaf, MAX_FILENAME_LEN - 1);
+                out_list[count].filename[MAX_FILENAME_LEN - 1] = '\0';
+                strncpy(out_list[count].full_path, child, sizeof(out_list[count].full_path) - 1);
+                out_list[count].full_path[sizeof(out_list[count].full_path) - 1] = '\0';
+                out_list[count].size_bytes = f.size();
+                out_list[count].is_directory = false;
+                count++;
+            }
+        }
+        f = root.openNextFile();
+    }
+    root.close();
+    return count;
+}
+
+int sd_card_scan_deep(const char* dir_path, media_file_item_t* out_list,
+                      int start_index, int max_items, sd_filter_t filter, int max_depth) {
+    if (!s_is_mounted || !out_list || start_index >= max_items) return start_index;
+    const char* dir = (dir_path && dir_path[0]) ? dir_path : "/";
+    return scan_deep_walk(dir, out_list, start_index, max_items, filter, 0, max_depth);
+}
+
+// =============================================================================
+// Default media roots
+// FAT lookups are case-insensitive, so "/music" resolves to an existing "Music".
+// =============================================================================
+
+bool sd_dir_exists(const char* path) {
+    if (!s_is_mounted || !path) return false;
+
+    File f = SD_MMC.open(path);
+    if (!f) return false;
+    bool ok = f.isDirectory();
+    f.close();
+    return ok;
+}
+
+const char* sd_music_root(void) {
+    if (sd_dir_exists("/Music")) return "/Music";
+    if (sd_dir_exists("/music")) return "/music";
+    return "/";
+}
+
+const char* sd_images_root(void) {
+    if (sd_dir_exists("/Images")) return "/Images";
+    if (sd_dir_exists("/images")) return "/images";
+    return "/";
+}

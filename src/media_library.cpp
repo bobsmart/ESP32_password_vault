@@ -153,7 +153,7 @@ static void add_track(const char* path, const char* filename, size_t size) {
 }
 
 static void walk(const char* dir, int depth) {
-    if (depth > 3 || s_track_count >= LIB_MAX_TRACKS) return;
+    if (depth > 6 || s_track_count >= LIB_MAX_TRACKS) return;
 
     File root = SD_MMC.open(dir);
     if (!root || !root.isDirectory()) return;
@@ -183,8 +183,16 @@ static void walk(const char* dir, int depth) {
 int media_library_scan(void) {
     if (!s_tracks || !sd_card_is_mounted()) return 0;
     s_track_count = 0;
-    walk("/", 0);
-    Serial.printf("[LIB] Indexed %d audio track(s)\n", s_track_count);
+
+    // Music lives in /Music when present; otherwise index the whole card
+    const char* root = sd_music_root();
+    walk(root, 0);
+    if (s_track_count == 0 && strcmp(root, "/") != 0) {
+        Serial.printf("[LIB] nothing in %s - falling back to card root\n", root);
+        walk("/", 0);
+    }
+
+    Serial.printf("[LIB] Indexed %d audio track(s) from %s\n", s_track_count, root);
     return s_track_count;
 }
 

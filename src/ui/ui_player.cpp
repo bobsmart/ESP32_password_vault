@@ -56,6 +56,7 @@ static ui_mode_t s_mode = UI_MODE_HOME;
 // Static storage (never on the LVGL task stack)
 static media_file_item_t s_dir_items[MAX_MEDIA_FILES];
 static int s_dir_count = 0;
+static int s_dir_top_count = 0;
 static media_file_item_t s_img_items[MAX_MEDIA_FILES];
 static int s_img_count = 0;
 
@@ -260,7 +261,18 @@ static void refresh_folders(void) {
     if (!s_list_folders) return;
 
     lv_obj_clean(s_list_folders);
+
+    // 1. Immediate level: folders + audio files
     s_dir_count = sd_card_scan_files(s_dir, s_dir_items, MAX_MEDIA_FILES, SD_FILTER_AUDIO);
+    s_dir_top_count = s_dir_count;
+
+    // 2. Recurse into every subfolder so nested tracks are listed too
+    for (int i = 0; i < s_dir_top_count && s_dir_count < MAX_MEDIA_FILES; i++) {
+        if (!s_dir_items[i].is_directory) continue;
+        if (strcmp(s_dir_items[i].filename, "..") == 0) continue;
+        s_dir_count = sd_card_scan_deep(s_dir_items[i].full_path, s_dir_items,
+                                        s_dir_count, MAX_MEDIA_FILES, SD_FILTER_AUDIO, 4);
+    }
 
     if (s_lbl_path) lv_label_set_text(s_lbl_path, s_dir);
 
@@ -271,13 +283,24 @@ static void refresh_folders(void) {
     }
 
     for (int i = 0; i < s_dir_count; i++) {
-        char buf[96];
+        char buf[120];
         lv_obj_t* b;
 
         if (s_dir_items[i].is_directory) {
             snprintf(buf, sizeof(buf), " %s", s_dir_items[i].filename);
             b = lv_list_add_btn(s_list_folders, LV_SYMBOL_DIRECTORY, buf);
             lv_obj_set_style_text_color(b, lv_color_hex(C_ACCENT), LV_PART_MAIN);
+        } else if (i >= s_dir_top_count) {
+            // Nested track: show its path relative to the current folder
+            const char* rel = s_dir_items[i].full_path;
+            size_t dlen = strlen(s_dir);
+            if (dlen > 0 && strncmp(rel, s_dir, dlen) == 0) {
+                rel += dlen;
+                if (*rel == '/') rel++;
+            }
+            snprintf(buf, sizeof(buf), " %s", rel);
+            b = lv_list_add_btn(s_list_folders, LV_SYMBOL_AUDIO, buf);
+            lv_obj_set_style_text_color(b, lv_color_hex(0xA8A8BC), LV_PART_MAIN);
         } else {
             snprintf(buf, sizeof(buf), " %s   %lu KB", s_dir_items[i].filename,
                      (unsigned long)(s_dir_items[i].size_bytes / 1024));
@@ -735,17 +758,27 @@ static void build_images(void) {
     lv_obj_set_style_bg_color(list, lv_color_hex(C_BG), LV_PART_MAIN);
     lv_obj_set_style_border_width(list, 0, LV_PART_MAIN);
 
-    s_img_count = sd_card_scan_files("/", s_img_items, MAX_MEDIA_FILES, SD_FILTER_IMAGE);
+    // Recursive scan: photos anywhere under /Images
+    s_img_count = sd_card_scan_deep(sd_images_root(), s_img_items, 0,
+                                    MAX_MEDIA_FILES, SD_FILTER_IMAGE, 4);
     if (s_img_count == 0) {
-        lv_obj_t* b = lv_list_add_btn(list, LV_SYMBOL_FILE, " No images on card (.jpg / .bmp / .png)");
+        lv_obj_t* b = lv_list_add_btn(list, LV_SYMBOL_FILE, " No images in /Images (.jpg / .png / .bmp)");
         lv_obj_set_style_text_color(b, lv_color_hex(C_DIM), LV_PART_MAIN);
         return;
     }
 
     for (int i = 0; i < s_img_count; i++) {
-        if (s_img_items[i].is_directory) continue;
-        char buf[96];
-        snprintf(buf, sizeof(buf), " %s   %lu KB", s_img_items[i].filename,
+        char buf[120];
+        const char* rel = s_img_items[i].full_path;
+        const char* root = sd_images_root();
+        size_t rlen = strlen(root);
+        if (rlen > 1 && strncmp(rel, root, rlen) == 0) {
+            rel += rlen;
+            if (*rel == '/') rel++;
+        } else if (*rel == '/') {
+            rel++;
+        }
+        snprintf(buf, sizeof(buf), " %s   %lu KB", rel,
                  (unsigned long)(s_img_items[i].size_bytes / 1024));
         lv_obj_t* b = lv_list_add_btn(list, LV_SYMBOL_IMAGE, buf);
         lv_obj_set_style_text_color(b, lv_color_hex(C_TEXT), LV_PART_MAIN);
@@ -859,6 +892,10 @@ void ui_init(void) {
     build_music();
     build_images();
     build_settings();
+
+    // Folder browser starts at /Music (falls back to card root)
+    strncpy(s_dir, sd_music_root(), sizeof(s_dir) - 1);
+    s_dir[sizeof(s_dir) - 1] = '\0';
 
     set_screen(UI_MODE_HOME);
 }
