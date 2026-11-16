@@ -13,6 +13,11 @@ static lv_obj_t* s_lbl_time = NULL;
 static lv_obj_t* s_slider_volume = NULL;
 static lv_obj_t* s_file_browser_modal = NULL;
 
+// Static (BSS) storage for the file list — deliberately NOT on the stack, because
+// the LVGL/loop task stack is only ~8 KB and MAX_MEDIA_FILES entries are ~5 KB.
+static media_file_item_t s_files[MAX_MEDIA_FILES];
+static int s_file_count = 0;
+
 static bool s_is_playing = false;
 static uint32_t s_total_duration = 0;
 
@@ -71,10 +76,10 @@ static void modal_close_event_cb(lv_event_t* e) {
 
 static void file_item_clicked_cb(lv_event_t* e) {
     if (lv_event_get_code(e) == LV_EVENT_CLICKED) {
-        const char* path = (const char*)lv_event_get_user_data(e);
-        if (path && s_file_select_cb) {
-            const char* leaf = strrchr(path, '/');
-            s_file_select_cb(path, leaf ? leaf + 1 : path);
+        // user_data carries (index + 1); 0/NULL means "not selectable"
+        int idx = (int)(intptr_t)lv_event_get_user_data(e) - 1;
+        if (idx >= 0 && idx < s_file_count && !s_files[idx].is_directory && s_file_select_cb) {
+            s_file_select_cb(s_files[idx].full_path, s_files[idx].filename);
         }
         ui_close_file_browser();
     }
@@ -137,27 +142,47 @@ void ui_open_file_browser(void) {
     lv_obj_set_style_border_width(list, 0, LV_PART_MAIN);
 
     if (!sd_card_is_mounted()) {
+        // Retry once — the card may have been inserted after boot
+        sd_card_init();
+    }
+
+    if (!sd_card_is_mounted()) {
         lv_obj_t* btn = lv_list_add_btn(list, LV_SYMBOL_WARNING, " MicroSD card not mounted");
         lv_obj_set_style_text_color(btn, lv_color_hex(0xFFAA00), LV_PART_MAIN);
         return;
     }
 
-    media_file_item_t files[MAX_MEDIA_FILES];
-    int count = sd_card_scan_media_files("/sdcard", files, MAX_MEDIA_FILES);
+    // Scan card root (mount-relative path "/") — FS prepends the "/sdcard" mount point
+    s_file_count = sd_card_scan_media_files("/", s_files, MAX_MEDIA_FILES);
 
-    if (count == 0) {
-        lv_obj_t* btn = lv_list_add_btn(list, LV_SYMBOL_FILE, " No .mjpeg / .avi files found");
+    if (s_file_count == 0) {
+        lv_obj_t* btn = lv_list_add_btn(list, LV_SYMBOL_FILE, " No .mjpeg / .avi / .jpg files found");
         lv_obj_set_style_text_color(btn, lv_color_hex(0x888888), LV_PART_MAIN);
+
+        char info[64];
+        snprintf(info, sizeof(info), " Card: %llu MB used / %llu MB",
+                 (unsigned long long)sd_card_get_used_mb(),
+                 (unsigned long long)sd_card_get_total_mb());
+        lv_obj_t* b2 = lv_list_add_btn(list, LV_SYMBOL_SD_CARD, info);
+        lv_obj_set_style_text_color(b2, lv_color_hex(0x666666), LV_PART_MAIN);
     } else {
-        for (int i = 0; i < count; i++) {
+        for (int i = 0; i < s_file_count; i++) {
             char desc[128];
-            snprintf(desc, sizeof(desc), " %s (%u KB)", files[i].filename, (unsigned)(files[i].size_bytes / 1024));
-            lv_obj_t* btn = lv_list_add_btn(list, LV_SYMBOL_VIDEO, desc);
-            // Store static copy of full path as user data
-            static char s_path_store[MAX_MEDIA_FILES][80];
-            strncpy(s_path_store[i], files[i].full_path, sizeof(s_path_store[i]) - 1);
-            s_path_store[i][sizeof(s_path_store[i]) - 1] = '\0';
-            lv_obj_add_event_cb(btn, file_item_clicked_cb, LV_EVENT_CLICKED, (void*)s_path_store[i]);
+            lv_obj_t* btn;
+
+            if (s_files[i].is_directory) {
+                snprintf(desc, sizeof(desc), " %s  (folder)", s_files[i].filename);
+                btn = lv_list_add_btn(list, LV_SYMBOL_DIRECTORY, desc);
+                lv_obj_set_style_text_color(btn, lv_color_hex(0xAAAAAA), LV_PART_MAIN);
+            } else {
+                snprintf(desc, sizeof(desc), " %s  (%lu KB)",
+                         s_files[i].filename,
+                         (unsigned long)(s_files[i].size_bytes / 1024));
+                btn = lv_list_add_btn(list, LV_SYMBOL_VIDEO, desc);
+                // Index+1 as user data (NULL/0 is reserved for "no user data")
+                lv_obj_add_event_cb(btn, file_item_clicked_cb, LV_EVENT_CLICKED,
+                                    (void*)(intptr_t)(i + 1));
+            }
         }
     }
 }

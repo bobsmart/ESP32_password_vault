@@ -167,11 +167,11 @@ void setup() {
     if (video_player_init()) {
         Serial.println("[VIDEO] Engine initialized & background decoder task active!");
 
-        // Auto-load first media file if available
+        // Auto-load first playable media file if available
         if (sd_card_is_mounted()) {
-            media_file_item_t list[1];
-            if (sd_card_scan_media_files("/sdcard", list, 1) > 0) {
-                video_player_open(list[0].full_path);
+            media_file_item_t first;
+            if (sd_card_scan_media_files("/", &first, 1) > 0 && !first.is_directory) {
+                video_player_open(first.full_path);
             }
         }
     } else {

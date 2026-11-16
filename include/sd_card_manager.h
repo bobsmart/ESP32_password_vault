@@ -22,6 +22,9 @@ typedef struct {
 // Initialize MicroSD card in 4-bit SDIO mode
 bool sd_card_init(void);
 
+// Unmount the card
+void sd_card_unmount(void);
+
 // Check if SD card is mounted
 bool sd_card_is_mounted(void);
 

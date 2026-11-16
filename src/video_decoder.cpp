@@ -5,6 +5,9 @@
 #include <SD_MMC.h>
 #include <FS.h>
 #include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#include <freertos/task.h>
 
 #define JPEG_MAX_FRAME_SIZE (128 * 1024) // 128 KB frame buffer in PSRAM
 
@@ -22,6 +25,7 @@ static video_player_info_t s_info = {
 
 static TaskHandle_t s_decoder_task_handle = NULL;
 static File s_video_file;
+static SemaphoreHandle_t s_file_mutex = NULL;
 static uint8_t* s_frame_buf = NULL;
 static int s_draw_offset_x = 0;
 static int s_draw_offset_y = 0;
@@ -96,18 +100,28 @@ static int read_next_avi_frame(File& file, uint8_t* buf, size_t max_size) {
 }
 
 static void video_decoder_task(void* param) {
-    Serial.println("[VIDEO] Decoder task running on Core 1");
+    Serial.println("[VIDEO] Decoder task running on Core 0");
 
     while (true) {
         if (s_info.state == VIDEO_STATE_PLAYING && s_video_file) {
             int64_t t_start = esp_timer_get_time();
             int frame_len = -1;
 
-            if (s_is_avi) {
-                frame_len = read_next_avi_frame(s_video_file, s_frame_buf, JPEG_MAX_FRAME_SIZE);
-            } else {
-                frame_len = read_next_mjpeg_frame(s_video_file, s_frame_buf, JPEG_MAX_FRAME_SIZE);
+            // Guard the File handle: the UI task may close/reopen it concurrently
+            if (xSemaphoreTake(s_file_mutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+                vTaskDelay(pdMS_TO_TICKS(5));
+                continue;
             }
+
+            if (s_info.state == VIDEO_STATE_PLAYING && s_video_file) {
+                if (s_is_avi) {
+                    frame_len = read_next_avi_frame(s_video_file, s_frame_buf, JPEG_MAX_FRAME_SIZE);
+                } else {
+                    frame_len = read_next_mjpeg_frame(s_video_file, s_frame_buf, JPEG_MAX_FRAME_SIZE);
+                }
+            }
+
+            xSemaphoreGive(s_file_mutex);
 
             if (frame_len > 0) {
                 // Decode & render directly via LovyanGFX's hardware SPI DMA pipeline
@@ -169,7 +183,15 @@ bool video_player_init(void) {
     s_draw_offset_x = 0;
     s_draw_offset_y = 38;
 
-    // Spawn decoder task pinned to Core 1
+    if (s_file_mutex == NULL) {
+        s_file_mutex = xSemaphoreCreateMutex();
+        if (s_file_mutex == NULL) {
+            Serial.println("[VIDEO] ERROR: Failed to create file mutex!");
+            return false;
+        }
+    }
+
+    // Spawn decoder task pinned to Core 0 so LVGL/touch stays smooth on Core 1
     BaseType_t res = xTaskCreatePinnedToCore(
         video_decoder_task,
         "vid_dec_task",
@@ -177,7 +199,7 @@ bool video_player_init(void) {
         NULL,
         5,
         &s_decoder_task_handle,
-        1 // Core 1
+        0 // Core 0
     );
 
     return (res == pdPASS);
@@ -189,8 +211,13 @@ bool video_player_open(const char* file_path) {
     video_player_stop();
 
     Serial.printf("[VIDEO] Opening file: %s\n", file_path);
+
+    xSemaphoreTake(s_file_mutex, portMAX_DELAY);
     s_video_file = SD_MMC.open(file_path);
-    if (!s_video_file) {
+    bool opened = (bool)s_video_file;
+    xSemaphoreGive(s_file_mutex);
+
+    if (!opened) {
         Serial.printf("[VIDEO] ERROR: Failed to open %s\n", file_path);
         s_info.state = VIDEO_STATE_ERROR;
         return false;
@@ -252,9 +279,17 @@ void video_player_toggle_play_pause(void) {
 
 void video_player_stop(void) {
     s_info.state = VIDEO_STATE_STOPPED;
-    if (s_video_file) {
-        s_video_file.close();
+
+    // Wait for the decoder task to release the File handle before closing it
+    if (s_file_mutex == NULL || xSemaphoreTake(s_file_mutex, pdMS_TO_TICKS(300)) == pdTRUE) {
+        if (s_video_file) {
+            s_video_file.close();
+        }
+        if (s_file_mutex) {
+            xSemaphoreGive(s_file_mutex);
+        }
     }
+
     s_info.current_frame = 0;
     s_info.current_sec = 0;
     ui_set_playback_state(false);
@@ -264,16 +299,22 @@ void video_player_stop(void) {
 }
 
 void video_player_seek(uint32_t target_sec) {
-    if (!s_video_file || s_info.duration_sec == 0) return;
+    if (s_info.duration_sec == 0) return;
+    if (s_file_mutex == NULL || xSemaphoreTake(s_file_mutex, pdMS_TO_TICKS(200)) != pdTRUE) return;
 
-    size_t fsize = s_video_file.size();
-    size_t target_offset = ((uint64_t)target_sec * fsize) / s_info.duration_sec;
-    s_video_file.seek(target_offset);
+    if (s_video_file) {
+        size_t fsize = s_video_file.size();
+        size_t target_offset = ((uint64_t)target_sec * fsize) / s_info.duration_sec;
+        s_video_file.seek(target_offset);
 
-    s_info.current_sec = target_sec;
-    s_info.current_frame = target_sec * s_info.fps;
-    ui_set_progress(s_info.current_sec, s_info.duration_sec);
-    Serial.printf("[VIDEO] Seek to %u sec (byte offset %u)\n", (unsigned)target_sec, (unsigned)target_offset);
+        s_info.current_sec = target_sec;
+        s_info.current_frame = target_sec * s_info.fps;
+        ui_set_progress(s_info.current_sec, s_info.duration_sec);
+        Serial.printf("[VIDEO] Seek to %u sec (byte offset %u)\n",
+                      (unsigned)target_sec, (unsigned)target_offset);
+    }
+
+    xSemaphoreGive(s_file_mutex);
 }
 
 const video_player_info_t* video_player_get_info(void) {
