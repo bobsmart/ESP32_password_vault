@@ -11,9 +11,10 @@
 
 /*=========================
    MEMORY SETTINGS
+   (CYD has NO PSRAM — keep this small)
  *=========================*/
 #define LV_MEM_CUSTOM 0
-#define LV_MEM_SIZE (48U * 1024U)
+#define LV_MEM_SIZE (32U * 1024U)
 #define LV_MEM_ATTR
 
 /*====================
@@ -64,7 +65,6 @@
 #define LV_USE_DROPDOWN   1
 #define LV_USE_IMG        1
 #define LV_USE_LABEL      1
-#define LV_LABEL_TEXT_SELECTION 1
 #define LV_USE_LINE       1
 #define LV_USE_ROLLER     1
 #define LV_USE_SLIDER     1
@@ -75,7 +75,7 @@
 /* Extra widgets */
 #define LV_USE_ANIMIMG    1
 #define LV_USE_CALENDAR   0
-#define LV_USE_CHART      0
+#define LV_USE_CHART      1
 #define LV_USE_COLORWHEEL 0
 #define LV_USE_IMGBTN     1
 #define LV_USE_KEYBOARD   1
@@ -89,7 +89,6 @@
 #define LV_USE_TABVIEW    1
 #define LV_USE_TILEVIEW   1
 #define LV_USE_WIN        1
-#define LV_USE_SPAN       1
 
 /* Layouts */
 #define LV_USE_FLEX       1

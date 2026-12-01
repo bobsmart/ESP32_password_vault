@@ -1,51 +1,52 @@
 #pragma once
 
 // =============================================================================
-// Hardware Pinout Configuration for ESP32-S3 4.0-inch Display (ES3C40P)
-// Module: ESP32-S3-WROOM-1 N16R8 (16MB Flash, 8MB Octal PSRAM)
+// ESP32-2432S028R "Cheap Yellow Display" (CYD) pin map
+// Verified against a working TFT_eSPI setup for this board:
+//   USE_HSPI_PORT, ILI9341_2_DRIVER, TFT_RGB_ORDER=TFT_BGR, TFT_INVERSION_OFF,
+//   SPI_FREQUENCY=55000000, SPI_READ_FREQUENCY=20000000,
+//   SPI_TOUCH_FREQUENCY=2500000
+//
+// Buses:
+//   HSPI (SPI2_HOST) : ILI9341-class display  13/12/14/15/2, BL 21
+//   SPI3             : XPT2046 resistive touch 32/39/25/33, IRQ 36
+//   separate bus     : microSD                 5/23/19/18
+//
+// NOTE: some CYD clones fit an ST7789 (+DCYD_PANEL_ST7789) and a few use
+// GPIO 27 instead of 21 for the backlight.
 // =============================================================================
 
-// --- LCD Display (ST7796S 4-Line SPI) ---
-#define LCD_WIDTH       320
-#define LCD_HEIGHT      480
-#define LCD_PIN_CS      10  // Chip Select (Active LOW)
-#define LCD_PIN_DC      46  // Data / Command (RS)
-#define LCD_PIN_SCLK    12  // SPI Bus Clock
-#define LCD_PIN_MOSI    11  // SPI Master Out Slave In
-#define LCD_PIN_MISO    13  // SPI Master In Slave Out
-#define LCD_PIN_RST     -1  // Shared with system reset (EN pin)
-#define LCD_PIN_BL      45  // Backlight PWM Control (Active HIGH)
-#define LCD_SPI_HOST    SPI2_HOST
-#define LCD_SPI_FREQ    40000000 // 40 MHz SPI (can test up to 80 MHz)
+// --- Display (ILI9341-class, HSPI) ---
+#define LCD_WIDTH        240
+#define LCD_HEIGHT       320
+#define LCD_PIN_MOSI     13
+#define LCD_PIN_MISO     12
+#define LCD_PIN_SCLK     14
+#define LCD_PIN_CS       15
+#define LCD_PIN_DC        2
+#define LCD_PIN_RST      -1    // wired to the board reset
+#define LCD_PIN_BL       21    // active HIGH (clone variant: 27)
+#define LCD_SPI_HOST     SPI2_HOST   // HSPI on classic ESP32
+#define LCD_SPI_FREQ     55000000    // reference value from the working config
 
-// --- Capacitive Touch (FT6336U I2C) ---
-#define TOUCH_PIN_SDA   16
-#define TOUCH_PIN_SCL   15
-#define TOUCH_PIN_INT   17
-#define TOUCH_PIN_RST   18
-#define TOUCH_I2C_ADDR  0x38
-#define TOUCH_I2C_FREQ  400000   // 400 kHz Fast I2C
+// --- Touch (XPT2046, resistive, own SPI bus) ---
+#define TOUCH_PIN_MOSI   32
+#define TOUCH_PIN_MISO   39
+#define TOUCH_PIN_SCLK   25
+#define TOUCH_PIN_CS     33
+#define TOUCH_PIN_IRQ    36    // input-only pin
+#define TOUCH_SPI_HOST   SPI3_HOST
+#define TOUCH_SPI_FREQ   2500000
 
-// --- Audio Subsystem (ES8311 Codec + FM8002E Amp) ---
-// Note: ES8311 control shares the I2C bus with Touch (SDA=16, SCL=15)
-#define AUDIO_I2C_SDA   16
-#define AUDIO_I2C_SCL   15
-#define AUDIO_I2C_ADDR  0x18     // ES8311 7-bit address
-#define AUDIO_I2C_FREQ  400000   // 400 kHz Fast I2C
-#define AUDIO_PIN_MCLK  4        // I2S Master Clock
-#define AUDIO_PIN_BCLK  5        // I2S Bit Clock
-#define AUDIO_PIN_DOUT  8        // I2S Data Out (DAC / Speaker - routed to GPIO8 on PCB)
-#define AUDIO_PIN_WS    7        // I2S Word Select (LRCK)
-#define AUDIO_PIN_DIN   6        // I2S Data In (Microphone - routed to GPIO6 on PCB)
-#define AUDIO_PIN_AMP   1        // FM8002E Enable (Active LOW, pull LOW to unmute)
+// --- microSD (shares its own SPI bus on the CYD) ---
+#define SD_PIN_CS         5
+#define SD_PIN_MOSI      23
+#define SD_PIN_MISO      19
+#define SD_PIN_SCLK      18
 
-// --- MicroSD Storage (SDIO 4-Bit Mode) ---
-#define SDIO_PIN_CLK    38
-#define SDIO_PIN_CMD    40
-#define SDIO_PIN_D0     39
-#define SDIO_PIN_D1     41
-#define SDIO_PIN_D2     48
-#define SDIO_PIN_D3     47
-
-// --- Onboard RGB Status LED ---
-#define LED_PIN_RGB     42       // WS2812B Single-wire
+// --- On-board extras ---
+#define PIN_RGB_LED_R     4
+#define PIN_RGB_LED_G    16
+#define PIN_RGB_LED_B    17
+#define PIN_LDR          34    // light dependent resistor (ADC1)
+#define PIN_SPEAKER      26    // optional passive buzzer/speaker pad
