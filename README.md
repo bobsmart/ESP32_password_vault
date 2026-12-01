@@ -62,6 +62,11 @@ screen to stop.
 interval slider, then **Save & Connect**. Everything is stored in NVS and reloaded on boot.
 
 The UI runs in **landscape 320×240** (rotation 3 from `include/pin_config.h`; use 1 for 90° CW).
+
+**Touch axis correction:** in rotation 3 LovyanGFX swaps the touch axes and then mirrors X, which
+leaves this panel's X mirrored (press right → registers left). `TOUCH_MIRROR_X` / `TOUCH_MIRROR_Y`
+in `include/pin_config.h` flip the axes *after* the driver's mapping. `Settings → Touch test`
+shows live mapped coordinates — tap each corner; values must follow the screen.
 Images are drawn at native size anchored top-left, so export them at **320×240** for a full frame
 (larger images are simply clipped).
 

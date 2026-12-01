@@ -33,6 +33,13 @@
 //   0 = portrait (240x320), 1 = 90° CW, 2 = 180°, 3 = 270° CW (= 90° CCW)
 #define LCD_ROTATION     3           // landscape, rotated 90° counter-clockwise
 
+// XPT2046 axis correction, applied AFTER LovyanGFX's rotation/affine mapping.
+// In landscape-CCW (rotation 3) the driver swaps the axes and then mirrors X,
+// which leaves this panel's X mirrored (press right -> registers left).
+// Flip these if touch lands mirrored after changing LCD_ROTATION.
+#define TOUCH_MIRROR_X   1
+#define TOUCH_MIRROR_Y   0
+
 // --- Touch (XPT2046, resistive, own SPI bus) ---
 #define TOUCH_PIN_MOSI   32
 #define TOUCH_PIN_MISO   39

@@ -39,6 +39,8 @@ static lv_obj_t* s_home = nullptr;
 static lv_obj_t* s_browse = nullptr;
 static lv_obj_t* s_settings = nullptr;
 static lv_obj_t* s_slide = nullptr;
+static lv_obj_t* s_touchtest = nullptr;
+static lv_obj_t* s_lbl_tt = nullptr;
 
 // browse widgets
 static lv_obj_t* s_list = nullptr;
@@ -95,6 +97,22 @@ static void touch_read_cb(lv_indev_drv_t* drv, lv_indev_data_t* data) {
     (void)drv;
     uint16_t x, y;
     if (tft.getTouch(&x, &y)) {
+        // Axis correction happens after LovyanGFX's own rotate/affine mapping
+        // (see TOUCH_MIRROR_X/Y in pin_config.h)
+    #if TOUCH_MIRROR_X
+        x = (uint16_t)(SCR_W - 1 - x);
+    #endif
+    #if TOUCH_MIRROR_Y
+        y = (uint16_t)(SCR_H - 1 - y);
+    #endif
+        if (x >= SCR_W) x = SCR_W - 1;
+        if (y >= SCR_H) y = SCR_H - 1;
+
+        if (s_lbl_tt) {
+            lv_label_set_text_fmt(s_lbl_tt, "x %3u   y %3u\n(left/right = %s)", x, y,
+                                  (x < SCR_W / 2) ? "LEFT half" : "RIGHT half");
+        }
+
         data->state = LV_INDEV_STATE_PR;
         data->point.x = x;
         data->point.y = y;
@@ -151,13 +169,16 @@ static void mk_topbar(lv_obj_t* parent, const char* title, lv_event_cb_t back_cb
 }
 
 static void show_screen(lv_obj_t* which) {
-    lv_obj_t* all[4] = { s_home, s_browse, s_settings, s_slide };
-    for (int i = 0; i < 4; i++) {
+    lv_obj_t* all[5] = { s_home, s_browse, s_settings, s_slide, s_touchtest };
+    for (int i = 0; i < 5; i++) {
         if (!all[i]) continue;
         if (all[i] == which) lv_obj_clear_flag(all[i], LV_OBJ_FLAG_HIDDEN);
         else lv_obj_add_flag(all[i], LV_OBJ_FLAG_HIDDEN);
     }
 }
+
+// forward declarations (used before their definitions)
+static void touchtest_open_cb(lv_event_t* e);
 
 // =============================================================================
 // Images / slideshow
@@ -541,6 +562,9 @@ static void build_settings(void) {
     lv_obj_set_style_bg_color(iv, lv_color_hex(0x00E5FF), LV_PART_INDICATOR);
     lv_obj_add_event_cb(iv, interval_cb, LV_EVENT_VALUE_CHANGED, NULL);
 
+    lv_obj_t* tt = mk_row(s_settings, "Touch test", touchtest_open_cb, TOP_H + 120, NULL);
+    (void)tt;
+
     lv_obj_t* save = lv_btn_create(s_settings);
     lv_obj_set_size(save, SCR_W - 24, 38);
     lv_obj_align(save, LV_ALIGN_TOP_LEFT, 12, TOP_H + 176);
@@ -699,6 +723,42 @@ static void build_slideshow(void) {
     lv_obj_add_flag(s_slide, LV_OBJ_FLAG_HIDDEN);
 }
 
+static void touchtest_close_cb(lv_event_t* e) {
+    (void)e;
+    lv_obj_add_flag(s_touchtest, LV_OBJ_FLAG_HIDDEN);
+    show_screen(s_settings);
+}
+
+static void touchtest_open_cb(lv_event_t* e) {
+    (void)e;
+    lv_obj_clear_flag(s_touchtest, LV_OBJ_FLAG_HIDDEN);
+    show_screen(s_touchtest);
+}
+
+static void build_touchtest(void) {
+    s_touchtest = lv_obj_create(lv_scr_act());
+    lv_obj_set_size(s_touchtest, SCR_W, SCR_H);
+    lv_obj_set_pos(s_touchtest, 0, 0);
+    lv_obj_set_style_bg_color(s_touchtest, lv_color_hex(0x000000), LV_PART_MAIN);
+    lv_obj_set_style_border_width(s_touchtest, 0, LV_PART_MAIN);
+    lv_obj_set_style_radius(s_touchtest, 0, LV_PART_MAIN);
+    lv_obj_add_event_cb(s_touchtest, touchtest_close_cb, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t* t = lv_label_create(s_touchtest);
+    lv_label_set_text(t, "TOUCH TEST - tap to exit");
+    lv_obj_set_style_text_color(t, lv_color_hex(0x00E5FF), LV_PART_MAIN);
+    lv_obj_set_style_text_font(t, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 6);
+
+    s_lbl_tt = lv_label_create(s_touchtest);
+    lv_label_set_text(s_lbl_tt, "x ---   y ---");
+    lv_obj_set_style_text_color(s_lbl_tt, lv_color_hex(0xE8E8F0), LV_PART_MAIN);
+    lv_obj_set_style_text_font(s_lbl_tt, &lv_font_montserrat_16, LV_PART_MAIN);
+    lv_obj_align(s_lbl_tt, LV_ALIGN_CENTER, 0, 0);
+
+    lv_obj_add_flag(s_touchtest, LV_OBJ_FLAG_HIDDEN);
+}
+
 // =============================================================================
 // setup / loop
 // =============================================================================
@@ -748,6 +808,7 @@ void setup() {
     build_browse();
     build_settings();
     build_slideshow();
+    build_touchtest();
     show_screen(s_home);
 
     bool ok = net_connect(&s_cfg, 12000);
