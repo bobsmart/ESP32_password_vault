@@ -63,24 +63,30 @@ printf 'user:%s\n' "$(openssl passwd -apr1 'secret')" > /etc/nginx/.htpasswd
 A `401` in the serial log (`[AUDIO] HTTP 401`, `[IMG] HTTP 401`) means the credentials are wrong.
 niginx `autoindex on;` / Apache `Options +Indexes` also work.
 
-Suggested layout:
+### Required directory names
+
+The firmware looks for **two fixed subdirectories** off the server URL — lowercase:
 
 ```
-~/media/
-├── Music/
+~/media/                    ← "Server" = http://1.2.3.4:8000/
+├── music/                  ← Home → Music browses http://1.2.3.4:8000/music/
 │   ├── track.mp3
 │   └── Album/track2.mp3
-└── Photos/
-    ├── 240x320-wallpaper.jpg
-    └── trip/beach.jpg
+└── pics/                   ← Home → Images browses http://1.2.3.4:8000/pics/
+    ├── beach-320x240.jpg
+    └── trip/sunset.jpg
 ```
+
+So with `Server = http://1.2.3.4:8000/` the device opens `…/music/` and `…/pics/` directly.
+Both roots are browsable (subdirectories included) and **Back stops at the root**, then returns home.
+If a root is missing or empty the firmware falls back to the server root, so other layouts still work.
 
 ## Using it
 
-**Home → Music** — browse the directory tree, tap an `.mp3` to stream it. The fixed dock
+**Home → Music** — browses `<server>/music/`, tap an `.mp3` to stream it. The fixed dock
 has play/pause, stop and a volume slider; the track name scrolls at the top of the dock.
 
-**Home → Images** — browse, tap any `.jpg/.png/.bmp` to start a full-screen slideshow from
+**Home → Images** — browses `<server>/pics/`, tap any `.jpg/.png/.bmp` to start a full-screen slideshow from
 that photo. It auto-advances every *slide interval* seconds (Settings, 3–60 s). Touch the
 screen to stop.
 

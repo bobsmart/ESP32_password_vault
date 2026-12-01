@@ -61,6 +61,7 @@ static char s_dir_url[NET_SERVER_LEN + 96];
 static rd_entry_t s_entries[RD_MAX_ENTRIES];
 static int s_entry_count = 0;
 
+static char s_root_url[NET_SERVER_LEN + 8];   // <server>/music/ or <server>/pics/
 static char s_play_url[NET_SERVER_LEN + 96];
 static char s_play_name[RD_NAME_LEN];
 static bool s_playing = false;
@@ -318,7 +319,7 @@ static void back_to_home_cb(lv_event_t* e) {
 static void browse_back_cb(lv_event_t* e) {
     (void)e;
 
-    size_t root_len = strlen(s_cfg.server);
+    size_t root_len = strlen(s_root_url);
     size_t cur_len  = strlen(s_dir_url);
 
     if (cur_len <= root_len + 1) {
@@ -339,8 +340,8 @@ static void browse_back_cb(lv_event_t* e) {
         up[l + 1] = '\0';
     }
 
-    if (strncmp(up, s_cfg.server, root_len) != 0) {
-        strncpy(up, s_cfg.server, sizeof(up) - 1);
+    if (strncmp(up, s_root_url, root_len) != 0) {
+        strncpy(up, s_root_url, sizeof(up) - 1);
         up[sizeof(up) - 1] = '\0';
     }
 
@@ -385,6 +386,18 @@ static void browse_render(void) {
     s_entry_count = rd_list(s_dir_url, s_cfg.http_user, s_cfg.http_pass,
                             s_entries, RD_MAX_ENTRIES);
 
+    // <server>/music or <server>/pics missing (or empty)?  fall back to the server root
+    // so the device still works with other directory layouts.
+    if (s_entry_count <= 0 && strcmp(s_dir_url, s_cfg.server) != 0) {
+        Serial.printf("[BROWSE] '%s' empty or unavailable, using %s\n", s_dir_url, s_cfg.server);
+        strncpy(s_root_url, s_cfg.server, sizeof(s_root_url) - 1);
+        s_root_url[sizeof(s_root_url) - 1] = '\0';
+        strncpy(s_dir_url, s_cfg.server, sizeof(s_dir_url) - 1);
+        s_dir_url[sizeof(s_dir_url) - 1] = '\0';
+        s_entry_count = rd_list(s_dir_url, s_cfg.http_user, s_cfg.http_pass,
+                                s_entries, RD_MAX_ENTRIES);
+    }
+
     int shown = 0;
     for (int i = 0; i < s_entry_count; i++) {
         bool wanted;
@@ -418,16 +431,31 @@ static void browse_render(void) {
     }
 
     if (shown == 0) {
-        lv_obj_t* b = lv_list_add_btn(s_list, LV_SYMBOL_FILE,
-                                      s_mode == MODE_MUSIC ? " no audio here" : " no images here");
+        char none[96];
+        snprintf(none, sizeof(none), s_mode == MODE_MUSIC ? " no MP3 in %s" : " no images in %s",
+                 s_dir_url);
+        lv_obj_t* b = lv_list_add_btn(s_list, LV_SYMBOL_FILE, none);
         lv_obj_set_style_text_color(b, lv_color_hex(0x888899), LV_PART_MAIN);
     }
 }
 
+// Media lives in a fixed subdirectory of the server: <server>/music and <server>/pics
+static void make_mode_root(browse_mode_t mode, const char* base, char* out, size_t cap) {
+    const char* sub = (mode == MODE_MUSIC) ? "music/" : "pics/";
+    size_t bl = strlen(base);
+    bool trailing_slash = (bl > 0 && base[bl - 1] == '/');
+    snprintf(out, cap, "%s%s%s", base, trailing_slash ? "" : "/", sub);
+}
+
 static void open_browse(browse_mode_t mode) {
     s_mode = mode;
-    strncpy(s_dir_url, s_cfg.server, sizeof(s_dir_url) - 1);
+
+    make_mode_root(mode, s_cfg.server, s_root_url, sizeof(s_root_url));
+    strncpy(s_dir_url, s_root_url, sizeof(s_dir_url) - 1);
     s_dir_url[sizeof(s_dir_url) - 1] = '\0';
+
+    Serial.printf("[BROWSE] root %s\n", s_root_url);
+
     show_screen(s_browse);
     browse_render();
 }
