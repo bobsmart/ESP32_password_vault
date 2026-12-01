@@ -40,7 +40,12 @@ Thumbs.db
 *.exe
 *.war
 
-# Large media files
+# PlatformIO artifacts
+.pio/
+.vscode/
+*.bin
+*.elf
+
 *.mp4
 *.tiff
 *.avi
