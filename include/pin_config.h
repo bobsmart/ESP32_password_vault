@@ -29,6 +29,10 @@
 #define LCD_SPI_HOST     SPI2_HOST   // HSPI on classic ESP32
 #define LCD_SPI_FREQ     55000000    // reference value from the working config
 
+// Display orientation: LovyanGFX counts rotation clockwise,
+//   0 = portrait (240x320), 1 = 90° CW, 2 = 180°, 3 = 270° CW (= 90° CCW)
+#define LCD_ROTATION     3           // landscape, rotated 90° counter-clockwise
+
 // --- Touch (XPT2046, resistive, own SPI bus) ---
 #define TOUCH_PIN_MOSI   32
 #define TOUCH_PIN_MISO   39

@@ -10,7 +10,7 @@ on a remote computer over HTTP, **streams MP3 audio** to the onboard speaker and
 | :--- | :--- |
 | SoC | ESP32-WROOM-32, dual core 240 MHz |
 | Flash | 4 MB QIO, **no PSRAM** |
-| Display | 2.8" 240x320 ILI9341-class (needs the `ILI9341_2` init), HSPI 55 MHz, **BGR**, inversion off |
+| Display | 2.8" 240x320 ILI9341-class (needs the `ILI9341_2` init), HSPI 55 MHz, **BGR**, inversion off, **landscape 320x240** (`LCD_ROTATION 3` = 90° CCW) |
 | Touch | XPT2046 resistive, separate SPI bus, 2.5 MHz |
 | Audio | **internal 8-bit DAC on GPIO 26** → SC8002B amp → JST speaker |
 | Extras | microSD slot, LDR (GPIO34), RGB LED (4/16/17) |
@@ -61,8 +61,9 @@ screen to stop.
 **Home → Settings** — WiFi SSID, password and server URL via the on-screen keyboard, slide
 interval slider, then **Save & Connect**. Everything is stored in NVS and reloaded on boot.
 
-Images are drawn at native size anchored top-left, so export them at **240×320** for a full
-frame (larger images are simply clipped).
+The UI runs in **landscape 320×240** (rotation 3 from `include/pin_config.h`; use 1 for 90° CW).
+Images are drawn at native size anchored top-left, so export them at **320×240** for a full frame
+(larger images are simply clipped).
 
 ## Build & flash
 

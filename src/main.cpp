@@ -27,10 +27,10 @@ LGFX_CYD& get_display(void) {
     return tft;
 }
 
-#define SCR_W 240
-#define SCR_H 320
-#define TOP_H 30
-#define BAR_H 54
+#define SCR_W 320          // landscape (rotation 3)
+#define SCR_H 240
+#define TOP_H 28
+#define BAR_H 46
 
 static net_config_t s_cfg;
 
@@ -442,14 +442,14 @@ static void edit_field(const char* title, char* buf, size_t cap, bool password) 
 
     lv_obj_t* ta = lv_textarea_create(s_edit_modal);
     lv_obj_set_size(ta, SCR_W - 16, 36);
-    lv_obj_align(ta, LV_ALIGN_TOP_MID, 0, 20);
+    lv_obj_align(ta, LV_ALIGN_TOP_MID, 0, 18);
     lv_textarea_set_one_line(ta, true);
     lv_textarea_set_password_mode(ta, password);
     lv_textarea_set_max_length(ta, (uint16_t)(cap - 1));
     lv_textarea_set_text(ta, buf);
 
     lv_obj_t* kb = lv_keyboard_create(s_edit_modal);
-    lv_obj_set_size(kb, SCR_W, 200);
+    lv_obj_set_size(kb, SCR_W, 130);
     lv_obj_align(kb, LV_ALIGN_BOTTOM_MID, 0, 0);
     lv_keyboard_set_textarea(kb, ta);
     lv_obj_add_event_cb(kb, kb_event_cb, LV_EVENT_ALL, NULL);
@@ -517,45 +517,39 @@ static void build_settings(void) {
     strncpy(s_edit_pass, s_cfg.pass, NET_PASS_LEN - 1);
     strncpy(s_edit_srv,  s_cfg.server, NET_SERVER_LEN - 1);
 
-    mk_row(s_settings, "WiFi SSID", row_ssid_cb, TOP_H + 30, &s_lbl_ssid);
-    mk_row(s_settings, "WiFi Password", row_pass_cb, TOP_H + 72, &s_lbl_pass);
-    mk_row(s_settings, "Server URL", row_srv_cb, TOP_H + 114, &s_lbl_srv);
+    mk_row(s_settings, "WiFi SSID", row_ssid_cb, TOP_H + 6, &s_lbl_ssid);
+    mk_row(s_settings, "WiFi Password", row_pass_cb, TOP_H + 44, &s_lbl_pass);
+    mk_row(s_settings, "Server URL", row_srv_cb, TOP_H + 82, &s_lbl_srv);
 
     s_lbl_net = lv_label_create(s_settings);
     lv_label_set_text(s_lbl_net, net_is_connected() ? net_ip_string() : "offline");
     lv_obj_set_style_text_color(s_lbl_net, lv_color_hex(0x777788), LV_PART_MAIN);
     lv_obj_set_style_text_font(s_lbl_net, &lv_font_montserrat_12, LV_PART_MAIN);
-    lv_obj_align(s_lbl_net, LV_ALIGN_TOP_LEFT, 10, TOP_H + 154);
+    lv_obj_align(s_lbl_net, LV_ALIGN_TOP_LEFT, 10, TOP_H + 122);
 
     lv_obj_t* sl = lv_label_create(s_settings);
     lv_label_set_text_fmt(sl, "slide interval: %us", (unsigned)s_cfg.slide_sec);
     lv_obj_set_style_text_color(sl, lv_color_hex(0xCCCCDD), LV_PART_MAIN);
     lv_obj_set_style_text_font(sl, &lv_font_montserrat_12, LV_PART_MAIN);
-    lv_obj_align(sl, LV_ALIGN_TOP_LEFT, 10, TOP_H + 172);
+    lv_obj_align(sl, LV_ALIGN_TOP_LEFT, 10, TOP_H + 138);
 
     lv_obj_t* iv = lv_slider_create(s_settings);
     lv_obj_set_size(iv, SCR_W - 24, 10);
-    lv_obj_align(iv, LV_ALIGN_TOP_LEFT, 12, TOP_H + 190);
+    lv_obj_align(iv, LV_ALIGN_TOP_LEFT, 12, TOP_H + 154);
     lv_slider_set_range(iv, 3, 60);
     lv_slider_set_value(iv, s_cfg.slide_sec, LV_ANIM_OFF);
     lv_obj_set_style_bg_color(iv, lv_color_hex(0x00E5FF), LV_PART_INDICATOR);
     lv_obj_add_event_cb(iv, interval_cb, LV_EVENT_VALUE_CHANGED, NULL);
 
     lv_obj_t* save = lv_btn_create(s_settings);
-    lv_obj_set_size(save, SCR_W - 24, 40);
-    lv_obj_align(save, LV_ALIGN_TOP_LEFT, 12, TOP_H + 212);
+    lv_obj_set_size(save, SCR_W - 24, 38);
+    lv_obj_align(save, LV_ALIGN_TOP_LEFT, 12, TOP_H + 176);
     lv_obj_set_style_radius(save, 10, LV_PART_MAIN);
     lv_obj_set_style_bg_color(save, lv_color_hex(0x005F73), LV_PART_MAIN);
     lv_obj_add_event_cb(save, save_and_connect_cb, LV_EVENT_CLICKED, NULL);
     lv_obj_t* svl = lv_label_create(save);
     lv_label_set_text(svl, LV_SYMBOL_SAVE "  Save & Connect");
     lv_obj_center(svl);
-
-    lv_obj_t* hint = lv_label_create(s_settings);
-    lv_label_set_text(hint, "PC: python3 -m http.server 8000 --directory media");
-    lv_obj_set_style_text_color(hint, lv_color_hex(0x666677), LV_PART_MAIN);
-    lv_obj_set_style_text_font(hint, &lv_font_montserrat_12, LV_PART_MAIN);
-    lv_obj_align(hint, LV_ALIGN_BOTTOM_LEFT, 6, -4);
 
     refresh_settings_labels();
 }
@@ -577,8 +571,8 @@ static void build_home(void) {
 
     for (int i = 0; i < 3; i++) {
         lv_obj_t* b = lv_btn_create(s_home);
-        lv_obj_set_size(b, SCR_W - 40, 54);
-        lv_obj_align(b, LV_ALIGN_TOP_MID, 0, 56 + i * 66);
+        lv_obj_set_size(b, SCR_W - 80, 46);
+        lv_obj_align(b, LV_ALIGN_TOP_MID, 0, TOP_H + 10 + i * 56);
         lv_obj_set_style_radius(b, 10, LV_PART_MAIN);
         lv_obj_set_style_bg_color(b, lv_color_hex(0x1A1A22), LV_PART_MAIN);
         lv_obj_set_style_border_color(b, lv_color_hex(0x00E5FF), LV_PART_MAIN);
@@ -674,10 +668,10 @@ static void build_browse(void) {
     lv_label_set_text(s_lbl_audio_state, "stopped");
     lv_obj_set_style_text_color(s_lbl_audio_state, lv_color_hex(0x777788), LV_PART_MAIN);
     lv_obj_set_style_text_font(s_lbl_audio_state, &lv_font_montserrat_12, LV_PART_MAIN);
-    lv_obj_align(s_lbl_audio_state, LV_ALIGN_BOTTOM_LEFT, 80, -2);
+    lv_obj_align(s_lbl_audio_state, LV_ALIGN_BOTTOM_LEFT, 78, -2);
 
     lv_obj_t* vol = lv_slider_create(dock);
-    lv_obj_set_size(vol, SCR_W - 140, 8);
+    lv_obj_set_size(vol, SCR_W - 176, 8);
     lv_obj_align(vol, LV_ALIGN_BOTTOM_RIGHT, -6, -6);
     lv_slider_set_range(vol, 0, 100);
     lv_slider_set_value(vol, s_cfg.volume, LV_ANIM_OFF);
@@ -719,7 +713,7 @@ void setup() {
     ap_set_event_cb(audio_event);
 
     tft.init();
-    tft.setRotation(0);          // portrait 240x320 reads better for lists
+    tft.setRotation(LCD_ROTATION);   // landscape, 90° counter-clockwise
     tft.setBrightness(200);
     tft.fillScreen(TFT_BLACK);
     Serial.printf("[TFT] %ldx%ld\n", (long)tft.width(), (long)tft.height());
