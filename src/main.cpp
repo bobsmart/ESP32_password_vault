@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <lvgl.h>
 #include <esp_heap_caps.h>
+#include <WiFi.h>
 #include <string.h>
 #include <strings.h>
 
@@ -39,8 +40,6 @@ static lv_obj_t* s_home = nullptr;
 static lv_obj_t* s_browse = nullptr;
 static lv_obj_t* s_settings = nullptr;
 static lv_obj_t* s_slide = nullptr;
-static lv_obj_t* s_touchtest = nullptr;
-static lv_obj_t* s_lbl_tt = nullptr;
 
 // browse widgets
 static lv_obj_t* s_list = nullptr;
@@ -52,10 +51,7 @@ static lv_obj_t* s_lbl_pp_icon = nullptr;
 static lv_obj_t* s_lbl_audio_state = nullptr;
 
 // settings widgets
-static lv_obj_t* s_lbl_ssid = nullptr;
-static lv_obj_t* s_lbl_pass = nullptr;
-static lv_obj_t* s_lbl_srv = nullptr;
-static lv_obj_t* s_lbl_net = nullptr;
+static lv_obj_t* s_lbl_net = nullptr;      // status line on the home screen
 static lv_obj_t* s_edit_modal = nullptr;
 
 typedef enum { MODE_MUSIC = 0, MODE_IMAGES = 1 } browse_mode_t;
@@ -107,11 +103,6 @@ static void touch_read_cb(lv_indev_drv_t* drv, lv_indev_data_t* data) {
     #endif
         if (x >= SCR_W) x = SCR_W - 1;
         if (y >= SCR_H) y = SCR_H - 1;
-
-        if (s_lbl_tt) {
-            lv_label_set_text_fmt(s_lbl_tt, "x %3u   y %3u\n(left/right = %s)", x, y,
-                                  (x < SCR_W / 2) ? "LEFT half" : "RIGHT half");
-        }
 
         data->state = LV_INDEV_STATE_PR;
         data->point.x = x;
@@ -169,32 +160,70 @@ static void mk_topbar(lv_obj_t* parent, const char* title, lv_event_cb_t back_cb
 }
 
 static void show_screen(lv_obj_t* which) {
-    lv_obj_t* all[5] = { s_home, s_browse, s_settings, s_slide, s_touchtest };
-    for (int i = 0; i < 5; i++) {
+    lv_obj_t* all[4] = { s_home, s_browse, s_settings, s_slide };
+    for (int i = 0; i < 4; i++) {
         if (!all[i]) continue;
         if (all[i] == which) lv_obj_clear_flag(all[i], LV_OBJ_FLAG_HIDDEN);
         else lv_obj_add_flag(all[i], LV_OBJ_FLAG_HIDDEN);
     }
 }
 
-// forward declarations (used before their definitions)
-static void touchtest_open_cb(lv_event_t* e);
-
 // =============================================================================
 // Images / slideshow
 // =============================================================================
 static bool draw_remote_image(const char* url) {
-    const char* dot = strrchr(url, '.');
-    if (!dot) return false;
+    // .htpasswd aware: fetch with HTTPClient, then decode from RAM.
+    // CYD has no PSRAM, so we cap the download and free it immediately.
+    HTTPClient http;
+    NetworkClient client;
+    http.setConnectTimeout(6000);
+    http.setTimeout(8000);
 
-    if (strcasecmp(dot, ".jpg") == 0 || strcasecmp(dot, ".jpeg") == 0) {
-        return tft.drawJpgUrl(url, 0, 0, SCR_W, SCR_H, 0, 0, 1.0f);
-    } else if (strcasecmp(dot, ".png") == 0) {
-        return tft.drawPngUrl(url, 0, 0, SCR_W, SCR_H, 0, 0, 1.0f);
-    } else if (strcasecmp(dot, ".bmp") == 0) {
-        return tft.drawBmpUrl(url, 0, 0, SCR_W, SCR_H, 0, 0, 1.0f);
+    if (!http.begin(client, url)) return false;
+    if (s_cfg.http_user[0]) http.setAuthorization(s_cfg.http_user, s_cfg.http_pass);
+
+    int code = http.GET();
+    if (code != HTTP_CODE_OK) {
+        Serial.printf("[IMG] HTTP %d %s%s\n", code, url,
+                      (code == 401) ? " (auth rejected)" : "");
+        http.end();
+        return false;
     }
-    return false;
+
+    int len = http.getSize();
+    if (len <= 0 || len > 250000) {
+        Serial.printf("[IMG] size %d out of range: %s\n", len, url);
+        http.end();
+        return false;
+    }
+
+    uint8_t* buf = (uint8_t*)malloc(len);
+    if (!buf) {
+        Serial.println("[IMG] out of memory for image");
+        http.end();
+        return false;
+    }
+
+    NetworkClient* st = http.getStreamPtr();
+    int got = st->readBytes(buf, len);
+    http.end();
+
+    bool ok = false;
+    const char* dot = strrchr(url, '.');
+    if (got == len && dot) {
+        if (strcasecmp(dot, ".jpg") == 0 || strcasecmp(dot, ".jpeg") == 0) {
+            ok = tft.drawJpg(buf, (uint32_t)len, 0, 0, SCR_W, SCR_H, 0, 0,
+                             lgfx::jpeg_div::jpeg_div_t::JPEG_DIV_NONE);
+        } else if (strcasecmp(dot, ".png") == 0) {
+            ok = tft.drawPng(buf, (uint32_t)len, 0, 0, SCR_W, SCR_H, 0, 0,
+                             lgfx::jpeg_div::jpeg_div_t::JPEG_DIV_NONE);
+        }
+    } else {
+        Serial.printf("[IMG] short read %d/%d\n", got, len);
+    }
+
+    free(buf);
+    return ok;
 }
 
 static int slideshow_collect(int* idxs, int cap) {
@@ -353,7 +382,8 @@ static void browse_render(void) {
         return;
     }
 
-    s_entry_count = rd_list(s_dir_url, s_entries, RD_MAX_ENTRIES);
+    s_entry_count = rd_list(s_dir_url, s_cfg.http_user, s_cfg.http_pass,
+                            s_entries, RD_MAX_ENTRIES);
 
     int shown = 0;
     for (int i = 0; i < s_entry_count; i++) {
@@ -405,11 +435,21 @@ static void open_browse(browse_mode_t mode) {
 // =============================================================================
 // Settings
 // =============================================================================
-static void refresh_settings_labels(void) {
-    if (s_lbl_ssid) lv_label_set_text(s_lbl_ssid, s_edit_ssid[0] ? s_edit_ssid : "(not set)");
-    if (s_lbl_pass) lv_label_set_text(s_lbl_pass, s_edit_pass[0] ? "********" : "(not set)");
-    if (s_lbl_srv)  lv_label_set_text(s_lbl_srv, s_edit_srv);
-}
+// ---------------------------------------------------------------------------
+// Settings: a scrollable menu, so everything fits the 320x240 landscape screen
+// ---------------------------------------------------------------------------
+static char s_edit_hu[NET_USER_LEN];
+static char s_edit_hp[NET_PASS_LEN];
+
+static lv_obj_t* s_settings_list = nullptr;
+static lv_obj_t* s_scan_modal = nullptr;
+
+typedef enum {
+    ROW_SSID = 0, ROW_PASS, ROW_SCAN, ROW_SERVER, ROW_HUSER, ROW_HPASS, ROW_SLIDE, ROW_SAVE
+} settings_row_t;
+
+static void settings_rebuild(void);
+static void open_scan_modal(void);
 
 static void edit_close(void) {
     if (s_edit_modal) {
@@ -431,7 +471,7 @@ static void kb_event_cb(lv_event_t* e) {
             s_edit_target[s_edit_cap - 1] = '\0';
         }
         edit_close();
-        refresh_settings_labels();
+        settings_rebuild();
     } else if (code == LV_EVENT_CANCEL) {
         edit_close();
     } else if (code == LV_EVENT_VALUE_CHANGED) {
@@ -462,7 +502,7 @@ static void edit_field(const char* title, char* buf, size_t cap, bool password) 
     lv_obj_align(lbl, LV_ALIGN_TOP_LEFT, 4, 2);
 
     lv_obj_t* ta = lv_textarea_create(s_edit_modal);
-    lv_obj_set_size(ta, SCR_W - 16, 36);
+    lv_obj_set_size(ta, SCR_W - 16, 34);
     lv_obj_align(ta, LV_ALIGN_TOP_MID, 0, 18);
     lv_textarea_set_one_line(ta, true);
     lv_textarea_set_password_mode(ta, password);
@@ -476,58 +516,162 @@ static void edit_field(const char* title, char* buf, size_t cap, bool password) 
     lv_obj_add_event_cb(kb, kb_event_cb, LV_EVENT_ALL, NULL);
 }
 
-static void row_ssid_cb(lv_event_t* e)   { (void)e; edit_field("WiFi SSID", s_edit_ssid, NET_SSID_LEN, false); }
-static void row_pass_cb(lv_event_t* e)   { (void)e; edit_field("WiFi Password", s_edit_pass, NET_PASS_LEN, true); }
-static void row_srv_cb(lv_event_t* e)    { (void)e; edit_field("Server URL", s_edit_srv, NET_SERVER_LEN, false); }
-
-static lv_obj_t* mk_row(lv_obj_t* parent, const char* label, lv_event_cb_t cb, int y,
-                        lv_obj_t** out_value) {
-    lv_obj_t* row = lv_btn_create(parent);
-    lv_obj_set_size(row, SCR_W - 16, 38);
-    lv_obj_align(row, LV_ALIGN_TOP_LEFT, 8, y);
-    lv_obj_set_style_radius(row, 8, LV_PART_MAIN);
-    lv_obj_set_style_bg_color(row, lv_color_hex(0x1A1A22), LV_PART_MAIN);
-    lv_obj_add_event_cb(row, cb, LV_EVENT_CLICKED, NULL);
-
-    lv_obj_t* l = lv_label_create(row);
-    lv_label_set_text(l, label);
-    lv_obj_set_style_text_color(l, lv_color_hex(0x777788), LV_PART_MAIN);
-    lv_obj_set_style_text_font(l, &lv_font_montserrat_12, LV_PART_MAIN);
-    lv_obj_align(l, LV_ALIGN_TOP_LEFT, 4, 1);
-
-    lv_obj_t* v = lv_label_create(row);
-    lv_label_set_text(v, "");
-    lv_label_set_long_mode(v, LV_LABEL_LONG_SCROLL_CIRCULAR);
-    lv_obj_set_width(v, SCR_W - 32);
-    lv_obj_set_style_text_color(v, lv_color_hex(0xE8E8F0), LV_PART_MAIN);
-    lv_obj_set_style_text_font(v, &lv_font_montserrat_12, LV_PART_MAIN);
-    lv_obj_align(v, LV_ALIGN_BOTTOM_LEFT, 4, -1);
-
-    if (out_value) *out_value = v;
-    return row;
+// ---- WiFi scan picker -----------------------------------------------------
+static void scan_close_cb(lv_event_t* e) {
+    (void)e;
+    if (s_scan_modal) { lv_obj_del(s_scan_modal); s_scan_modal = nullptr; }
 }
 
-static void save_and_connect_cb(lv_event_t* e) {
-    (void)e;
+static void scan_pick_cb(lv_event_t* e) {
+    const char* ssid = (const char*)lv_event_get_user_data(e);
+    if (ssid) {
+        strncpy(s_edit_ssid, ssid, NET_SSID_LEN - 1);
+        s_edit_ssid[NET_SSID_LEN - 1] = '\0';
+        Serial.printf("[SET] picked SSID '%s'\n", s_edit_ssid);
+    }
+    scan_close_cb(e);
+    settings_rebuild();
+}
 
+static void open_scan_modal(void) {
+    static char f_ssids[16][NET_SSID_LEN];
+    int n = net_scan(f_ssids, 16);
+
+    scan_close_cb(NULL);
+
+    s_scan_modal = lv_obj_create(lv_scr_act());
+    lv_obj_set_size(s_scan_modal, SCR_W, SCR_H);
+    lv_obj_set_pos(s_scan_modal, 0, 0);
+    lv_obj_set_style_bg_color(s_scan_modal, lv_color_hex(0x101014), LV_PART_MAIN);
+    lv_obj_set_style_border_width(s_scan_modal, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(s_scan_modal, 4, LV_PART_MAIN);
+    lv_obj_clear_flag(s_scan_modal, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t* hd = lv_label_create(s_scan_modal);
+    lv_label_set_text(hd, "pick a network");
+    lv_obj_set_style_text_color(hd, lv_color_hex(0x00E5FF), LV_PART_MAIN);
+    lv_obj_set_style_text_font(hd, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_align(hd, LV_ALIGN_TOP_LEFT, 4, 0);
+
+    lv_obj_t* list = lv_list_create(s_scan_modal);
+    lv_obj_set_size(list, SCR_W - 8, SCR_H - 28);
+    lv_obj_align(list, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_obj_set_style_bg_color(list, lv_color_hex(0x101014), LV_PART_MAIN);
+    lv_obj_set_style_border_width(list, 0, LV_PART_MAIN);
+
+    lv_obj_t* cancel = lv_list_add_btn(list, LV_SYMBOL_CLOSE, " cancel");
+    lv_obj_add_event_cb(cancel, scan_close_cb, LV_EVENT_CLICKED, NULL);
+
+    if (n == 0) {
+        lv_obj_t* b = lv_list_add_btn(list, LV_SYMBOL_WARNING, " no networks found");
+        lv_obj_set_style_text_color(b, lv_color_hex(0xFFAA00), LV_PART_MAIN);
+        return;
+    }
+    for (int i = 0; i < n; i++) {
+        lv_obj_t* b = lv_list_add_btn(list, LV_SYMBOL_WIFI, f_ssids[i]);
+        lv_obj_set_style_text_font(b, &lv_font_montserrat_12, LV_PART_MAIN);
+        lv_obj_add_event_cb(b, scan_pick_cb, LV_EVENT_CLICKED, (void*)f_ssids[i]);
+    }
+}
+
+// ---- rows ---------------------------------------------------------------
+static void apply_and_connect(void) {
     strncpy(s_cfg.ssid, s_edit_ssid, NET_SSID_LEN - 1);
     s_cfg.ssid[NET_SSID_LEN - 1] = '\0';
     strncpy(s_cfg.pass, s_edit_pass, NET_PASS_LEN - 1);
     s_cfg.pass[NET_PASS_LEN - 1] = '\0';
     strncpy(s_cfg.server, s_edit_srv, NET_SERVER_LEN - 1);
     s_cfg.server[NET_SERVER_LEN - 1] = '\0';
+    strncpy(s_cfg.http_user, s_edit_hu, NET_USER_LEN - 1);
+    s_cfg.http_user[NET_USER_LEN - 1] = '\0';
+    strncpy(s_cfg.http_pass, s_edit_hp, NET_PASS_LEN - 1);
+    s_cfg.http_pass[NET_PASS_LEN - 1] = '\0';
 
     net_config_save(&s_cfg);
+    ap_set_auth(s_cfg.http_user, s_cfg.http_pass);
 
-    if (s_lbl_net) lv_label_set_text(s_lbl_net, "connecting...");
-    bool ok = net_connect(&s_cfg, 15000);
-    if (s_lbl_net) lv_label_set_text(s_lbl_net, ok ? net_ip_string() : "WiFi failed");
+    bool ok = net_connect(&s_cfg, 20000);
+    Serial.printf("[SET] connect %s (%s)\n", ok ? "OK" : "FAILED", net_status_text());
+    settings_rebuild();
 }
 
-static void interval_cb(lv_event_t* e) {
-    lv_obj_t* sl = lv_event_get_target(e);
-    s_cfg.slide_sec = (uint16_t)lv_slider_get_value(sl);
-    net_config_save(&s_cfg);
+static void settings_row_cb(lv_event_t* e) {
+    int id = (int)(intptr_t)lv_event_get_user_data(e);
+
+    switch (id) {
+        case ROW_SSID:   edit_field("WiFi network", s_edit_ssid, NET_SSID_LEN, false); break;
+        case ROW_PASS:   edit_field("WiFi password", s_edit_pass, NET_PASS_LEN, true); break;
+        case ROW_SCAN:   open_scan_modal(); break;
+        case ROW_SERVER: edit_field("Server URL", s_edit_srv, NET_SERVER_LEN, false); break;
+        case ROW_HUSER:  edit_field("HTTP user (.htpasswd)", s_edit_hu, NET_USER_LEN, false); break;
+        case ROW_HPASS:  edit_field("HTTP password (.htpasswd)", s_edit_hp, NET_PASS_LEN, true); break;
+        case ROW_SLIDE: {
+            static const uint16_t steps[] = { 3, 5, 8, 15, 30, 60 };
+            uint16_t cur = s_cfg.slide_sec;
+            int next = 0;
+            for (int i = 0; i < 6; i++) {
+                if (steps[i] == cur) { next = (i + 1) % 6; break; }
+            }
+            s_cfg.slide_sec = steps[next];
+            net_config_save(&s_cfg);
+            settings_rebuild();
+            break;
+        }
+        case ROW_SAVE:   apply_and_connect(); break;
+        default: break;
+    }
+}
+
+static void settings_rebuild(void) {
+    if (!s_settings_list) return;
+    lv_obj_clean(s_settings_list);
+
+    char buf[110];
+    static const struct { int id; const char* sym; } rows[] = {
+        { ROW_SSID,   LV_SYMBOL_WIFI      },
+        { ROW_PASS,   LV_SYMBOL_EDIT      },
+        { ROW_SCAN,   LV_SYMBOL_REFRESH   },
+        { ROW_SERVER, LV_SYMBOL_DIRECTORY },
+        { ROW_HUSER,  LV_SYMBOL_EDIT      },
+        { ROW_HPASS,  LV_SYMBOL_KEYBOARD  },
+        { ROW_SLIDE,  LV_SYMBOL_IMAGE     },
+        { ROW_SAVE,   LV_SYMBOL_SAVE      },
+    };
+    const int row_count = sizeof(rows) / sizeof(rows[0]);
+
+    for (int i = 0; i < row_count; i++) {
+        const char* label = "";
+        const char* value = "";
+
+        switch (rows[i].id) {
+            case ROW_SSID:   label = "WiFi";         value = s_edit_ssid[0] ? s_edit_ssid : "<not set>"; break;
+            case ROW_PASS:   label = "WiFi pass";    value = s_edit_pass[0] ? "********" : "<not set>"; break;
+            case ROW_SCAN:   label = "Network";      value = net_is_connected() ? net_ip_string() : net_status_text(); break;
+            case ROW_SERVER: label = "Server";       value = s_edit_srv; break;
+            case ROW_HUSER:  label = "HTTP user";    value = s_edit_hu[0] ? s_edit_hu : "<none>"; break;
+            case ROW_HPASS:  label = "HTTP pass";    value = s_edit_hp[0] ? "********" : "<none>"; break;
+            case ROW_SLIDE: {
+                label = "Slide";
+                snprintf(buf, sizeof(buf), "%us", (unsigned)s_cfg.slide_sec);
+                value = buf;
+                break;
+            }
+            case ROW_SAVE:   label = "Save & Connect"; value = ""; break;
+            default: break;
+        }
+
+        char line[110];
+        if (value[0]) snprintf(line, sizeof(line), " %s:  %s", label, value);
+        else          snprintf(line, sizeof(line), " %s", label);
+
+        lv_obj_t* b = lv_list_add_btn(s_settings_list, rows[i].sym, line);
+        lv_obj_set_style_text_font(b, &lv_font_montserrat_12, LV_PART_MAIN);
+        lv_obj_set_style_text_color(b,
+                                    rows[i].id == ROW_SAVE ? lv_color_hex(0x00E5FF)
+                                                           : lv_color_hex(0xE8E8F0),
+                                    LV_PART_MAIN);
+        lv_obj_add_event_cb(b, settings_row_cb, LV_EVENT_CLICKED, (void*)(intptr_t)rows[i].id);
+    }
 }
 
 static void build_settings(void) {
@@ -537,45 +681,17 @@ static void build_settings(void) {
     strncpy(s_edit_ssid, s_cfg.ssid, NET_SSID_LEN - 1);
     strncpy(s_edit_pass, s_cfg.pass, NET_PASS_LEN - 1);
     strncpy(s_edit_srv,  s_cfg.server, NET_SERVER_LEN - 1);
+    strncpy(s_edit_hu,   s_cfg.http_user, NET_USER_LEN - 1);
+    strncpy(s_edit_hp,   s_cfg.http_pass, NET_PASS_LEN - 1);
 
-    mk_row(s_settings, "WiFi SSID", row_ssid_cb, TOP_H + 6, &s_lbl_ssid);
-    mk_row(s_settings, "WiFi Password", row_pass_cb, TOP_H + 44, &s_lbl_pass);
-    mk_row(s_settings, "Server URL", row_srv_cb, TOP_H + 82, &s_lbl_srv);
+    s_settings_list = lv_list_create(s_settings);
+    lv_obj_set_size(s_settings_list, SCR_W, SCR_H - TOP_H);
+    lv_obj_align(s_settings_list, LV_ALIGN_TOP_MID, 0, TOP_H);
+    lv_obj_set_style_bg_color(s_settings_list, lv_color_hex(0x101014), LV_PART_MAIN);
+    lv_obj_set_style_border_width(s_settings_list, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(s_settings_list, 2, LV_PART_MAIN);
 
-    s_lbl_net = lv_label_create(s_settings);
-    lv_label_set_text(s_lbl_net, net_is_connected() ? net_ip_string() : "offline");
-    lv_obj_set_style_text_color(s_lbl_net, lv_color_hex(0x777788), LV_PART_MAIN);
-    lv_obj_set_style_text_font(s_lbl_net, &lv_font_montserrat_12, LV_PART_MAIN);
-    lv_obj_align(s_lbl_net, LV_ALIGN_TOP_LEFT, 10, TOP_H + 122);
-
-    lv_obj_t* sl = lv_label_create(s_settings);
-    lv_label_set_text_fmt(sl, "slide interval: %us", (unsigned)s_cfg.slide_sec);
-    lv_obj_set_style_text_color(sl, lv_color_hex(0xCCCCDD), LV_PART_MAIN);
-    lv_obj_set_style_text_font(sl, &lv_font_montserrat_12, LV_PART_MAIN);
-    lv_obj_align(sl, LV_ALIGN_TOP_LEFT, 10, TOP_H + 138);
-
-    lv_obj_t* iv = lv_slider_create(s_settings);
-    lv_obj_set_size(iv, SCR_W - 24, 10);
-    lv_obj_align(iv, LV_ALIGN_TOP_LEFT, 12, TOP_H + 154);
-    lv_slider_set_range(iv, 3, 60);
-    lv_slider_set_value(iv, s_cfg.slide_sec, LV_ANIM_OFF);
-    lv_obj_set_style_bg_color(iv, lv_color_hex(0x00E5FF), LV_PART_INDICATOR);
-    lv_obj_add_event_cb(iv, interval_cb, LV_EVENT_VALUE_CHANGED, NULL);
-
-    lv_obj_t* tt = mk_row(s_settings, "Touch test", touchtest_open_cb, TOP_H + 120, NULL);
-    (void)tt;
-
-    lv_obj_t* save = lv_btn_create(s_settings);
-    lv_obj_set_size(save, SCR_W - 24, 38);
-    lv_obj_align(save, LV_ALIGN_TOP_LEFT, 12, TOP_H + 176);
-    lv_obj_set_style_radius(save, 10, LV_PART_MAIN);
-    lv_obj_set_style_bg_color(save, lv_color_hex(0x005F73), LV_PART_MAIN);
-    lv_obj_add_event_cb(save, save_and_connect_cb, LV_EVENT_CLICKED, NULL);
-    lv_obj_t* svl = lv_label_create(save);
-    lv_label_set_text(svl, LV_SYMBOL_SAVE "  Save & Connect");
-    lv_obj_center(svl);
-
-    refresh_settings_labels();
+    settings_rebuild();
 }
 
 // =============================================================================
@@ -609,6 +725,13 @@ static void build_home(void) {
         lv_obj_set_style_text_font(l, &lv_font_montserrat_14, LV_PART_MAIN);
         lv_obj_center(l);
     }
+
+    // connection state, so a WiFi problem is visible without a serial console
+    s_lbl_net = lv_label_create(s_home);
+    lv_label_set_text(s_lbl_net, net_status_text());
+    lv_obj_set_style_text_color(s_lbl_net, lv_color_hex(0x8888AA), LV_PART_MAIN);
+    lv_obj_set_style_text_font(s_lbl_net, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_align(s_lbl_net, LV_ALIGN_BOTTOM_MID, 0, -6);
 }
 
 static void playpause_cb(lv_event_t* e) {
@@ -723,42 +846,6 @@ static void build_slideshow(void) {
     lv_obj_add_flag(s_slide, LV_OBJ_FLAG_HIDDEN);
 }
 
-static void touchtest_close_cb(lv_event_t* e) {
-    (void)e;
-    lv_obj_add_flag(s_touchtest, LV_OBJ_FLAG_HIDDEN);
-    show_screen(s_settings);
-}
-
-static void touchtest_open_cb(lv_event_t* e) {
-    (void)e;
-    lv_obj_clear_flag(s_touchtest, LV_OBJ_FLAG_HIDDEN);
-    show_screen(s_touchtest);
-}
-
-static void build_touchtest(void) {
-    s_touchtest = lv_obj_create(lv_scr_act());
-    lv_obj_set_size(s_touchtest, SCR_W, SCR_H);
-    lv_obj_set_pos(s_touchtest, 0, 0);
-    lv_obj_set_style_bg_color(s_touchtest, lv_color_hex(0x000000), LV_PART_MAIN);
-    lv_obj_set_style_border_width(s_touchtest, 0, LV_PART_MAIN);
-    lv_obj_set_style_radius(s_touchtest, 0, LV_PART_MAIN);
-    lv_obj_add_event_cb(s_touchtest, touchtest_close_cb, LV_EVENT_CLICKED, NULL);
-
-    lv_obj_t* t = lv_label_create(s_touchtest);
-    lv_label_set_text(t, "TOUCH TEST - tap to exit");
-    lv_obj_set_style_text_color(t, lv_color_hex(0x00E5FF), LV_PART_MAIN);
-    lv_obj_set_style_text_font(t, &lv_font_montserrat_12, LV_PART_MAIN);
-    lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 6);
-
-    s_lbl_tt = lv_label_create(s_touchtest);
-    lv_label_set_text(s_lbl_tt, "x ---   y ---");
-    lv_obj_set_style_text_color(s_lbl_tt, lv_color_hex(0xE8E8F0), LV_PART_MAIN);
-    lv_obj_set_style_text_font(s_lbl_tt, &lv_font_montserrat_16, LV_PART_MAIN);
-    lv_obj_align(s_lbl_tt, LV_ALIGN_CENTER, 0, 0);
-
-    lv_obj_add_flag(s_touchtest, LV_OBJ_FLAG_HIDDEN);
-}
-
 // =============================================================================
 // setup / loop
 // =============================================================================
@@ -769,6 +856,7 @@ void setup() {
 
     net_config_load(&s_cfg);
     ap_set_volume(s_cfg.volume);
+    ap_set_auth(s_cfg.http_user, s_cfg.http_pass);
     ap_init();
     ap_set_event_cb(audio_event);
 
@@ -808,16 +896,12 @@ void setup() {
     build_browse();
     build_settings();
     build_slideshow();
-    build_touchtest();
     show_screen(s_home);
 
-    bool ok = net_connect(&s_cfg, 12000);
-    if (ok) {
-        if (s_lbl_net) lv_label_set_text(s_lbl_net, net_ip_string());
-        Serial.printf("[NET] IP %s\n", net_ip_string());
-    } else {
-        Serial.println("[NET] offline - configure in Settings");
-    }
+    bool ok = net_connect(&s_cfg, 20000);
+    if (s_lbl_net) lv_label_set_text(s_lbl_net, ok ? net_ip_string() : net_status_text());
+    if (ok) Serial.printf("[NET] IP %s\n", net_ip_string());
+    else    Serial.println("[NET] offline - open Settings");
 
     Serial.println("[UI] ready");
 }

@@ -105,7 +105,8 @@ static uint32_t size_from_row(const char* row) {
     return digits ? v : 0;
 }
 
-int rd_list(const char* url, rd_entry_t* out, int max_entries) {
+int rd_list(const char* url, const char* user, const char* pass,
+            rd_entry_t* out, int max_entries) {
     if (!url || !out || max_entries <= 0) return 0;
 
     HTTPClient http;
@@ -116,6 +117,11 @@ int rd_list(const char* url, rd_entry_t* out, int max_entries) {
     if (!http.begin(client, url)) {
         Serial.printf("[HTTP] begin failed: %s\n", url);
         return 0;
+    }
+
+    // .htpasswd / HTTP Basic auth when credentials were configured
+    if (user && user[0]) {
+        http.setAuthorization(user, pass ? pass : "");
     }
 
     int code = http.GET();

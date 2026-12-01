@@ -34,7 +34,33 @@ Any static file server that emits directory listings works. Simplest:
 python3 -m http.server 8000 --directory ~/media
 ```
 
-Then, in **Settings → Server URL**, point at it, e.g. `http://192.168.1.20:8000/`.
+Then, in **Settings → Server**, point at it, e.g. `http://192.168.1.20:8000/`.
+
+### .htpasswd / HTTP Basic auth
+
+If the server is protected, set **Settings → HTTP user** and **Settings → HTTP pass** to the
+`.htpasswd` credentials. All three request paths send `Authorization: Basic ...`:
+
+| Request | How the credentials are applied |
+| :--- | :--- |
+| directory listing | `HTTPClient::setAuthorization()` |
+| image download | `HTTPClient::setAuthorization()` (then decoded from RAM) |
+| MP3 stream | `AudioFileSourceHttpAuth` (`include/audio_source_http.h`) — ESP8266Audio's own HTTP source cannot send auth |
+
+To protect a `python3 -m http.server`, put it behind nginx or Apache:
+
+```nginx
+location /media/ {
+    auth_basic           "restricted";
+    auth_basic_user_file /etc/nginx/.htpasswd;
+    autoindex            on;
+}
+```
+```bash
+printf 'user:%s\n' "$(openssl passwd -apr1 'secret')" > /etc/nginx/.htpasswd
+```
+
+A `401` in the serial log (`[AUDIO] HTTP 401`, `[IMG] HTTP 401`) means the credentials are wrong.
 niginx `autoindex on;` / Apache `Options +Indexes` also work.
 
 Suggested layout:
@@ -58,15 +84,27 @@ has play/pause, stop and a volume slider; the track name scrolls at the top of t
 that photo. It auto-advances every *slide interval* seconds (Settings, 3–60 s). Touch the
 screen to stop.
 
-**Home → Settings** — WiFi SSID, password and server URL via the on-screen keyboard, slide
-interval slider, then **Save & Connect**. Everything is stored in NVS and reloaded on boot.
+**Home → Settings** — a scrollable menu (everything fits the landscape screen):
+
+| Row | Action |
+| :--- | :--- |
+| WiFi | type the SSID, or… |
+| WiFi pass | type the password (masked) |
+| Network | **scan and pick** a network from a list — avoids typos |
+| Server | base URL of the media server |
+| HTTP user / HTTP pass | `.htpasswd` credentials |
+| Slide | tap to cycle 3→5→8→15→30→60 s |
+| Save & Connect | writes NVS and connects (20 s timeout) |
+
+The row values are written back after each edit; **Save & Connect** is what actually applies and
+connects. The current IP or failure reason is shown on that row and on the home screen.
 
 The UI runs in **landscape 320×240** (rotation 3 from `include/pin_config.h`; use 1 for 90° CW).
 
 **Touch axis correction:** in rotation 3 LovyanGFX swaps the touch axes and then mirrors X, which
 leaves this panel's X mirrored (press right → registers left). `TOUCH_MIRROR_X` / `TOUCH_MIRROR_Y`
-in `include/pin_config.h` flip the axes *after* the driver's mapping. `Settings → Touch test`
-shows live mapped coordinates — tap each corner; values must follow the screen.
+in `include/pin_config.h` flip the axes *after* the driver's mapping. Touch is calibrated for this
+panel — no touch-test screen or calibration step is needed.
 Images are drawn at native size anchored top-left, so export them at **320×240** for a full frame
 (larger images are simply clipped).
 
@@ -97,7 +135,8 @@ Expected boot log:
 | `include/LGFX_CYD.h` | LovyanGFX panel + touch config (`-DCYD_PANEL_ST7789` for clones) |
 | `include/audio_out_cyd.h` | DAC‑CH1-only `AudioOutput` (8-bit mono, volume) |
 | `src/audio_player.cpp` | HTTP MP3 stream in a FreeRTOS task on core 0 |
-| `src/net_config.cpp` | WiFi connect + NVS settings |
+| `src/net_config.cpp` | WiFi connect/scan + NVS settings (incl. `.htpasswd` creds) |
+| `include/audio_source_http.h` | `AudioFileSource` with HTTP Basic auth |
 | `src/remote_dir.cpp` | HTTP directory-listing parser (`<a href>` → entries) |
 | `src/main.cpp` | LVGL UI: Music / Images / Settings, slideshow, player dock |
 
@@ -108,5 +147,7 @@ LVGL is touched only from the Arduino `loop()` task (core 1); the decoder owns c
 * 8-bit DAC through a ~4 kHz filter — podcasts/audiobooks sound fine, music is muffled
 * One stream at a time; no queue/playlist yet (browse → tap each track)
 * No TLS — plain `http://` only (a `https://` URL will fail)
+* **2.4 GHz WiFi only** — the ESP32 has no 5 GHz radio, so a 5 GHz-only SSID will not appear in
+  the scan list and cannot connect
 * Slideshow downloads each photo on demand, so a slow link shows a visible pause per image
 * `arduino-audio-tools`' analog output was rejected: it enables both DAC channels

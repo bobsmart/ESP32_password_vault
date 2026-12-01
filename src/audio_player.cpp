@@ -2,10 +2,12 @@
 #include "audio_out_cyd.h"
 
 #include <Arduino.h>
-#include <AudioFileSourceHTTPStream.h>
+#include "audio_source_http.h"
 #include <AudioGeneratorMP3.h>
 
-static AudioFileSourceHTTPStream* s_src = nullptr;
+static AudioFileSourceHttpAuth*   s_src = nullptr;
+static char s_user[33] = {0};
+static char s_pass[65] = {0};
 static AudioGeneratorMP3*         s_mp3 = nullptr;
 static AudioOutputCydDac          s_out;
 
@@ -76,7 +78,7 @@ bool ap_play_url(const char* url) {
     strncpy(s_url, url, sizeof(s_url) - 1);
     s_url[sizeof(s_url) - 1] = '\0';
 
-    s_src = new AudioFileSourceHTTPStream(s_url);
+    s_src = new AudioFileSourceHttpAuth(s_url, s_user, s_pass);
     if (!s_src) return false;
 
     s_mp3 = new AudioGeneratorMP3();
@@ -140,6 +142,16 @@ void ap_stop(void) {
 
 bool ap_is_busy(void) {
     return s_busy;
+}
+
+void ap_set_auth(const char* user, const char* pass) {
+    s_user[0] = '\0';
+    s_pass[0] = '\0';
+    if (user && user[0]) {
+        strncpy(s_user, user, sizeof(s_user) - 1);
+        strncpy(s_pass, pass ? pass : "", sizeof(s_pass) - 1);
+    }
+    Serial.printf("[AP] auth %s\n", s_user[0] ? "enabled" : "disabled");
 }
 
 void ap_set_volume(uint8_t pct) {

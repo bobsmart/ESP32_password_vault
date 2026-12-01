@@ -23,7 +23,9 @@ typedef struct {
 // Fetch an HTTP directory listing (python -m http.server, nginx/Apache
 // autoindex, WebDAV-ish) and parse the <a href> entries into out[].
 // url must be an absolute http:// URL.
-int rd_list(const char* url, rd_entry_t* out, int max_entries);
+// user/pass are the .htpasswd credentials (pass "" for no auth)
+int rd_list(const char* url, const char* user, const char* pass,
+            rd_entry_t* out, int max_entries);
 
 // Join a base directory URL with a child href into an absolute URL
 void rd_join(const char* base, const char* href, char* out, size_t out_len);

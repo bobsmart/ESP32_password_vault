@@ -18,6 +18,9 @@ bool ap_play_url(const char* url);
 
 void ap_stop(void);        // stop + release the output
 bool ap_is_busy(void);     // decoding / playing
+// HTTP Basic auth credentials for the stream (empty user = no auth)
+void ap_set_auth(const char* user, const char* pass);
+
 void ap_set_volume(uint8_t pct);
 uint8_t ap_get_volume(void);
 

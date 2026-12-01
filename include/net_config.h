@@ -10,29 +10,33 @@ extern "C" {
 #define NET_SSID_LEN     33
 #define NET_PASS_LEN     65
 #define NET_SERVER_LEN   160
+#define NET_USER_LEN     33
 
 typedef struct {
     char     ssid[NET_SSID_LEN];
     char     pass[NET_PASS_LEN];
     char     server[NET_SERVER_LEN];   // e.g. http://192.168.1.20:8000/media/
-    uint16_t slide_sec;                // slideshow dwell time
-    uint8_t  volume;                   // 0..100
+    char     http_user[NET_USER_LEN];  // .htpasswd user ("" = no auth)
+    char     http_pass[NET_PASS_LEN];  // .htpasswd password
+    uint16_t slide_sec;
+    uint8_t  volume;
 } net_config_t;
 
-// Load from NVS (defaults filled in when empty)
 void net_config_load(net_config_t* cfg);
-
-// Persist to NVS
 bool net_config_save(const net_config_t* cfg);
-
-// Reset to compile-time defaults
 void net_config_defaults(net_config_t* cfg);
 
-// Blocking WiFi connect (returns true when an IP was obtained)
+// Blocking connect. Always tears down any previous attempt first.
 bool net_connect(const net_config_t* cfg, uint32_t timeout_ms);
 
 bool net_is_connected(void);
 const char* net_ip_string(void);
+
+// WiFi.status() in words, for the UI
+const char* net_status_text(void);
+
+// Blocking scan; fills up to max SSIDs (strongest first). Returns count.
+int net_scan(char out[][NET_SSID_LEN], int max);
 
 #ifdef __cplusplus
 }
