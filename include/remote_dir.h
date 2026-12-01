@@ -1,0 +1,36 @@
+#pragma once
+
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define RD_MAX_ENTRIES 64
+#define RD_NAME_LEN    56
+#define RD_URL_LEN    192
+
+typedef struct {
+    char     name[RD_NAME_LEN];
+    char     url[RD_URL_LEN];
+    uint32_t size_bytes;
+    bool     is_dir;
+    bool     is_parent;
+} rd_entry_t;
+
+// Fetch an HTTP directory listing (python -m http.server, nginx/Apache
+// autoindex, WebDAV-ish) and parse the <a href> entries into out[].
+// url must be an absolute http:// URL.
+int rd_list(const char* url, rd_entry_t* out, int max_entries);
+
+// Join a base directory URL with a child href into an absolute URL
+void rd_join(const char* base, const char* href, char* out, size_t out_len);
+
+bool rd_is_audio(const char* name);
+bool rd_is_image(const char* name);
+
+#ifdef __cplusplus
+}
+#endif

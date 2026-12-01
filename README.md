@@ -1,75 +1,106 @@
-# CYD Branch — ESP32-2432S028R ("Cheap Yellow Display")
+# CYD Network Media Client — ESP32-2432S028R
 
-> This branch targets a **different device** from `main` / `feature/scaffold-ui-framework`,
-> which hold the ESP32-S3 (ES3C40P, 4.0" ST7796 + ES8311) media player.
+Turns the Cheap Yellow Display into a **network media player**: it browses a folder tree
+on a remote computer over HTTP, **streams MP3 audio** to the onboard speaker and plays a
+**slideshow of photos** from the same server.
 
-## Target hardware
+## Hardware
 
 | Item | Value |
 | :--- | :--- |
-| SoC | ESP32-WROOM-32 (dual-core, 240 MHz) |
-| Flash | 4 MB, **QIO** (no PSRAM) |
-| Display | 2.8" 240x320 **ILI9341-class** — needs the `ILI9341_2` init, on **HSPI**, **BGR** order, inversion OFF, **55 MHz** |
-| Touch | **XPT2046** resistive, own SPI bus at 2.5 MHz |
-| Audio | **internal DAC** (Mozzi `MOZZI_OUTPUT_INTERNAL_DAC`) → GPIO 26 |
-| Extras | microSD (SPI), LDR on GPIO34, RGB LED (4/16/17) |
+| SoC | ESP32-WROOM-32, dual core 240 MHz |
+| Flash | 4 MB QIO, **no PSRAM** |
+| Display | 2.8" 240x320 ILI9341-class (needs the `ILI9341_2` init), HSPI 55 MHz, **BGR**, inversion off |
+| Touch | XPT2046 resistive, separate SPI bus, 2.5 MHz |
+| Audio | **internal 8-bit DAC on GPIO 26** → SC8002B amp → JST speaker |
+| Extras | microSD slot, LDR (GPIO34), RGB LED (4/16/17) |
 
-These constants are taken from a known-good TFT_eSPI setup for this exact board
-(`USE_HSPI_PORT`, `ILI9341_2_DRIVER`, `TFT_RGB_ORDER=TFT_BGR`, `TFT_INVERSION_OFF`,
-`SPI_FREQUENCY=55000000`, `SPI_READ_FREQUENCY=20000000`, `SPI_TOUCH_FREQUENCY=2500000`)
-and translated to LovyanGFX in `include/LGFX_CYD.h`.
+## Audio path (the part that trips people up)
 
-Bootable from the board's own USB port (CH340).
+The CYD has **no I2S DAC chip**. Sound comes from the ESP32's own DAC:
 
-## Pin map
+* driven **through I2S in DAC mode**, and **channel 1 only** (`DAC_CHANNEL_MASK_CH1` = GPIO26)
+* **channel 0 is GPIO25 — the touch controller's SPI clock.** Enabling both channels
+  (which ESP8266Audio's `AudioOutputInternalDAC` does) breaks touch, so this project ships
+  its own `AudioOutputCydDac` (`include/audio_out_cyd.h`)
+* 8-bit mono, filtered above ~4 kHz: fine for speech/podcasts, admittedly lo-fi for music
+* **MP3 only** — the AAC decoder needs ~45 KB of working memory this board does not have
 
-| Block | Signal | GPIO |
-| :--- | :--- | :--- |
-| ILI9341 | MOSI / MISO / SCLK / CS / DC / RST / BL | 13 / 12 / 14 / 15 / 2 / – / 21 |
-| XPT2046 | MOSI / MISO / SCLK / CS / IRQ | 32 / 39 / 25 / 33 / 36 |
-| microSD | CS / MOSI / MISO / SCLK | 5 / 23 / 19 / 18 |
-| RGB LED | R / G / B | 4 / 16 / 17 (active LOW) |
-| LDR | analog | 34 |
+## Server side
 
-**Clone variants:** some boards fit an **ST7789** panel — add `-DCYD_PANEL_ST7789` to
-`build_flags` (compiles either way; the macro selects `lgfx::Panel_ST7789`) — and a few wire
-the backlight to **GPIO 27** instead of 21 (`LCD_PIN_BL` in `include/pin_config.h`).
+Any static file server that emits directory listings works. Simplest:
 
-**Environments:** `cyd2usb` (default, USB-only revision) and `cyd` (also has the native USB
-port). Both share the same wiring block.
+```bash
+python3 -m http.server 8000 --directory ~/media
+```
 
-## Current firmware — bring-up / verification
+Then, in **Settings → Server URL**, point at it, e.g. `http://192.168.1.20:8000/`.
+niginx `autoindex on;` / Apache `Options +Indexes` also work.
 
-`src/main.cpp` is a hardware check, not the final app:
+Suggested layout:
 
-* Initialises the panel in landscape (320x240) and LVGL 8
-* Three touch buttons with event logging to serial
-* **Live touch coordinate readout** — use it to calibrate `x_min/x_max/y_min/y_max` in `LGFX_CYD.h`
-* Six colour bars (red green blue yellow cyan magenta) to confirm `rgb_order` / `invert`
-* Prints CPU, flash size, heap and PSRAM at boot
+```
+~/media/
+├── Music/
+│   ├── track.mp3
+│   └── Album/track2.mp3
+└── Photos/
+    ├── 240x320-wallpaper.jpg
+    └── trip/beach.jpg
+```
+
+## Using it
+
+**Home → Music** — browse the directory tree, tap an `.mp3` to stream it. The fixed dock
+has play/pause, stop and a volume slider; the track name scrolls at the top of the dock.
+
+**Home → Images** — browse, tap any `.jpg/.png/.bmp` to start a full-screen slideshow from
+that photo. It auto-advances every *slide interval* seconds (Settings, 3–60 s). Touch the
+screen to stop.
+
+**Home → Settings** — WiFi SSID, password and server URL via the on-screen keyboard, slide
+interval slider, then **Save & Connect**. Everything is stored in NVS and reloaded on boot.
+
+Images are drawn at native size anchored top-left, so export them at **240×320** for a full
+frame (larger images are simply clipped).
 
 ## Build & flash
 
 ```bash
-pio run                # build
-pio run -t upload      # flash (upload_speed 921600)
+pio run                # build (env cyd2usb, or -e cyd)
+pio run -t upload
 pio device monitor -b 115200
 ```
 
 Expected boot log:
 
 ```
-==============================================
-  CYD bring-up  ·  ESP32-2432S028R
-==============================================
-[SYS] CPU 240 MHz | flash 4 MB | heap ... KB | PSRAM 0 KB
-[TFT] ILI9341 320x240
-[232341][E][LovyanGFX] ...   (none expected)
-[TOUCH] XPT2046 cs=33 irq=36
+=== CYD network media client ===
+[DAC] DAC channel 1 (GPIO26) at 44100 Hz      (first time audio starts)
+[TFT] 240x320
+[CFG] ssid='homewifi' server='http://192.168.1.20:8000/' slide=8s vol=60
+[NET] IP 192.168.1.42
 [UI] ready
 ```
 
-## Notes
-* Partition table `min_spiffs.csv` → ~1.9 MB app on the 4 MB part
-* No PSRAM: `LV_MEM_SIZE` is 32 KB and the draw buffer is 20 lines double-buffered in internal RAM
-* LVGL must only be touched from the Arduino `loop()` task (same rule as the S3 branch)
+## Architecture
+
+| File | Role |
+| :--- | :--- |
+| `include/pin_config.h` | CYD pin map, panel/touch/audio constants |
+| `include/LGFX_CYD.h` | LovyanGFX panel + touch config (`-DCYD_PANEL_ST7789` for clones) |
+| `include/audio_out_cyd.h` | DAC‑CH1-only `AudioOutput` (8-bit mono, volume) |
+| `src/audio_player.cpp` | HTTP MP3 stream in a FreeRTOS task on core 0 |
+| `src/net_config.cpp` | WiFi connect + NVS settings |
+| `src/remote_dir.cpp` | HTTP directory-listing parser (`<a href>` → entries) |
+| `src/main.cpp` | LVGL UI: Music / Images / Settings, slideshow, player dock |
+
+LVGL is touched only from the Arduino `loop()` task (core 1); the decoder owns core 0.
+
+## Known limitations
+
+* 8-bit DAC through a ~4 kHz filter — podcasts/audiobooks sound fine, music is muffled
+* One stream at a time; no queue/playlist yet (browse → tap each track)
+* No TLS — plain `http://` only (a `https://` URL will fail)
+* Slideshow downloads each photo on demand, so a slow link shows a visible pause per image
+* `arduino-audio-tools`' analog output was rejected: it enables both DAC channels

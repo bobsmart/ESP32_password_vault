@@ -1,206 +1,787 @@
 #include <Arduino.h>
 #include <lvgl.h>
 #include <esp_heap_caps.h>
+#include <string.h>
+#include <strings.h>
 
 #include "pin_config.h"
 #include "LGFX_CYD.h"
+#include "display_instance.h"
+#include "net_config.h"
+#include "remote_dir.h"
+#include "audio_player.h"
 
 // =============================================================================
-// Cheap Yellow Display — bring-up / hardware verification firmware
-//   * ILI9341 240x320 on SPI2
-//   * XPT2046 resistive touch on SPI3
-//   * LVGL 8 test UI + live touch readout (for calibration)
+//  CYD network media client
+//    Music   : stream MP3 from a remote HTTP directory -> internal DAC (GPIO26)
+//    Images  : stream JPEG/PNG/BMP from the same server as a slideshow
+//    Settings: WiFi + server URL + slide interval, kept in NVS
+//
+//  Server side (any static file server with directory listings), e.g.
+//      python3 -m http.server 8000 --directory ~/media
 // =============================================================================
 
 static LGFX_CYD tft;
 
-#define LV_BUF_PIXELS (LCD_WIDTH * 20)   // 20 lines, double buffered
-static lv_disp_draw_buf_t s_draw_buf;
-static lv_color_t* s_buf1 = nullptr;
-static lv_color_t* s_buf2 = nullptr;
+LGFX_CYD& get_display(void) {
+    return tft;
+}
 
-static lv_obj_t* s_lbl_touch = nullptr;
-static lv_obj_t* s_lbl_click = nullptr;
+#define SCR_W 240
+#define SCR_H 320
+#define TOP_H 30
+#define BAR_H 54
 
-// -----------------------------------------------------------------------------
+static net_config_t s_cfg;
+
+// screens
+static lv_obj_t* s_home = nullptr;
+static lv_obj_t* s_browse = nullptr;
+static lv_obj_t* s_settings = nullptr;
+static lv_obj_t* s_slide = nullptr;
+
+// browse widgets
+static lv_obj_t* s_list = nullptr;
+static lv_obj_t* s_lbl_browse_title = nullptr;
+
+// player widgets
+static lv_obj_t* s_lbl_now = nullptr;
+static lv_obj_t* s_lbl_pp_icon = nullptr;
+static lv_obj_t* s_lbl_audio_state = nullptr;
+
+// settings widgets
+static lv_obj_t* s_lbl_ssid = nullptr;
+static lv_obj_t* s_lbl_pass = nullptr;
+static lv_obj_t* s_lbl_srv = nullptr;
+static lv_obj_t* s_lbl_net = nullptr;
+static lv_obj_t* s_edit_modal = nullptr;
+
+typedef enum { MODE_MUSIC = 0, MODE_IMAGES = 1 } browse_mode_t;
+static browse_mode_t s_mode = MODE_MUSIC;
+
+static char s_dir_url[NET_SERVER_LEN + 96];
+static rd_entry_t s_entries[RD_MAX_ENTRIES];
+static int s_entry_count = 0;
+
+static char s_play_url[NET_SERVER_LEN + 96];
+static char s_play_name[RD_NAME_LEN];
+static bool s_playing = false;
+
+static bool     s_slide_active = false;
+static int      s_slide_idx = 0;
+static uint32_t s_slide_last = 0;
+
+// editing buffers (committed to s_cfg on Save & Connect)
+static char s_edit_ssid[NET_SSID_LEN];
+static char s_edit_pass[NET_PASS_LEN];
+static char s_edit_srv[NET_SERVER_LEN];
+static char* s_edit_target = nullptr;
+static size_t s_edit_cap = 0;
+
+// =============================================================================
 // LVGL glue
-// -----------------------------------------------------------------------------
+// =============================================================================
 static void disp_flush_cb(lv_disp_drv_t* drv, const lv_area_t* area, lv_color_t* px) {
     uint32_t w = (area->x2 - area->x1 + 1);
     uint32_t h = (area->y2 - area->y1 + 1);
-
     tft.startWrite();
     tft.setAddrWindow(area->x1, area->y1, w, h);
     tft.writePixels((uint16_t*)&px->full, w * h, true);
     tft.endWrite();
-
     lv_disp_flush_ready(drv);
 }
 
 static void touch_read_cb(lv_indev_drv_t* drv, lv_indev_data_t* data) {
     (void)drv;
     uint16_t x, y;
-    bool pressed = tft.getTouch(&x, &y);
-
-    if (pressed) {
+    if (tft.getTouch(&x, &y)) {
         data->state = LV_INDEV_STATE_PR;
         data->point.x = x;
         data->point.y = y;
-
-        if (s_lbl_touch) {
-            lv_label_set_text_fmt(s_lbl_touch, "touch: %4u , %4u", x, y);
-        }
     } else {
         data->state = LV_INDEV_STATE_REL;
     }
 }
 
-// -----------------------------------------------------------------------------
-// Demo UI
-// -----------------------------------------------------------------------------
-static void btn_cb(lv_event_t* e) {
-    const char* name = (const char*)lv_event_get_user_data(e);
-    if (s_lbl_click) {
-        lv_label_set_text_fmt(s_lbl_click, "last press: %s", name ? name : "?");
-    }
-    Serial.printf("[UI] button pressed: %s\n", name ? name : "?");
+// =============================================================================
+// UI helpers
+// =============================================================================
+static lv_obj_t* mk_screen(void) {
+    lv_obj_t* o = lv_obj_create(lv_scr_act());
+    lv_obj_set_size(o, SCR_W, SCR_H);
+    lv_obj_set_style_bg_color(o, lv_color_hex(0x101014), LV_PART_MAIN);
+    lv_obj_set_style_border_width(o, 0, LV_PART_MAIN);
+    lv_obj_set_style_radius(o, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(o, 0, LV_PART_MAIN);
+    lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE);
+    return o;
 }
 
-static void build_ui(void) {
-    lv_obj_t* scr = lv_scr_act();
-    lv_obj_set_style_bg_color(scr, lv_color_hex(0x101014), LV_PART_MAIN);
+// Builds the top bar; optionally returns the title label so callers can update it
+static void mk_topbar(lv_obj_t* parent, const char* title, lv_event_cb_t back_cb,
+                      lv_obj_t** out_title) {
+    lv_obj_t* bar = lv_obj_create(parent);
+    lv_obj_set_size(bar, SCR_W, TOP_H);
+    lv_obj_align(bar, LV_ALIGN_TOP_MID, 0, 0);
+    lv_obj_set_style_bg_color(bar, lv_color_hex(0x1A1A22), LV_PART_MAIN);
+    lv_obj_set_style_border_width(bar, 0, LV_PART_MAIN);
+    lv_obj_set_style_radius(bar, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(bar, 2, LV_PART_MAIN);
+    lv_obj_clear_flag(bar, LV_OBJ_FLAG_SCROLLABLE);
 
-    // Header
-    lv_obj_t* title = lv_label_create(scr);
-    lv_label_set_text(title, "CYD  ESP32-2432S028R");
-    lv_obj_set_style_text_color(title, lv_color_hex(0x00E5FF), LV_PART_MAIN);
-    lv_obj_set_style_text_font(title, &lv_font_montserrat_16, LV_PART_MAIN);
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 6);
-
-    // Live touch coordinate readout (use this to tune XPT2046 x_min/max)
-    s_lbl_touch = lv_label_create(scr);
-    lv_label_set_text(s_lbl_touch, "touch: ---- , ----");
-    lv_obj_set_style_text_color(s_lbl_touch, lv_color_hex(0xAAAAAA), LV_PART_MAIN);
-    lv_obj_set_style_text_font(s_lbl_touch, &lv_font_montserrat_12, LV_PART_MAIN);
-    lv_obj_align(s_lbl_touch, LV_ALIGN_TOP_MID, 0, 30);
-
-    s_lbl_click = lv_label_create(scr);
-    lv_label_set_text(s_lbl_click, "last press: none");
-    lv_obj_set_style_text_color(s_lbl_click, lv_color_hex(0x777777), LV_PART_MAIN);
-    lv_obj_set_style_text_font(s_lbl_click, &lv_font_montserrat_12, LV_PART_MAIN);
-    lv_obj_align(s_lbl_click, LV_ALIGN_TOP_MID, 0, 48);
-
-    // Buttons
-    const char* names[3] = { "One", "Two", "Three" };
-    for (int i = 0; i < 3; i++) {
-        lv_obj_t* b = lv_btn_create(scr);
-        lv_obj_set_size(b, 88, 46);
-        lv_obj_align(b, LV_ALIGN_TOP_LEFT, 12 + i * 100, 74);
-        lv_obj_set_style_radius(b, 10, LV_PART_MAIN);
-        lv_obj_set_style_bg_color(b, lv_color_hex(0x1E1E2A), LV_PART_MAIN);
-        lv_obj_set_style_border_color(b, lv_color_hex(0x00E5FF), LV_PART_MAIN);
-        lv_obj_set_style_border_width(b, 1, LV_PART_MAIN);
-        lv_obj_add_event_cb(b, btn_cb, LV_EVENT_CLICKED, (void*)names[i]);
-
-        lv_obj_t* l = lv_label_create(b);
-        lv_label_set_text(l, names[i]);
-        lv_obj_set_style_text_color(l, lv_color_hex(0xE8E8F0), LV_PART_MAIN);
-        lv_obj_center(l);
+    if (back_cb) {
+        lv_obj_t* back = lv_btn_create(bar);
+        lv_obj_set_size(back, 24, 24);
+        lv_obj_align(back, LV_ALIGN_LEFT_MID, 0, 0);
+        lv_obj_set_style_radius(back, 12, LV_PART_MAIN);
+        lv_obj_set_style_bg_color(back, lv_color_hex(0x2A2A36), LV_PART_MAIN);
+        lv_obj_add_event_cb(back, back_cb, LV_EVENT_CLICKED, NULL);
+        lv_obj_t* bl = lv_label_create(back);
+        lv_label_set_text(bl, LV_SYMBOL_LEFT);
+        lv_obj_center(bl);
     }
 
-    // Colour bars — verifies panel colour order / inversion
-    const uint32_t colours[6] = { 0xFF0000, 0x00FF00, 0x0000FF, 0xFFFF00, 0x00FFFF, 0xFF00FF };
-    for (int i = 0; i < 6; i++) {
-        lv_obj_t* bar = lv_obj_create(scr);
-        lv_obj_set_size(bar, 50, 22);
-        lv_obj_align(bar, LV_ALIGN_TOP_LEFT, 12 + i * 50, 134);
-        lv_obj_set_style_bg_color(bar, lv_color_hex(colours[i]), LV_PART_MAIN);
-        lv_obj_set_style_border_width(bar, 0, LV_PART_MAIN);
-        lv_obj_set_style_radius(bar, 0, LV_PART_MAIN);
-    }
+    lv_obj_t* lbl = lv_label_create(bar);
+    lv_label_set_text(lbl, title);
+    lv_obj_set_style_text_color(lbl, lv_color_hex(0x00E5FF), LV_PART_MAIN);
+    lv_obj_set_style_text_font(lbl, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_align(lbl, LV_ALIGN_LEFT_MID, 30, 0);
 
-    lv_obj_t* note = lv_label_create(scr);
-    lv_label_set_text(note,
-        "red green blue yellow cyan magenta\n"
-        "If order differs, flip rgb_order in LGFX_CYD.h");
-    lv_obj_set_style_text_color(note, lv_color_hex(0x888899), LV_PART_MAIN);
-    lv_obj_set_style_text_font(note, &lv_font_montserrat_12, LV_PART_MAIN);
-    lv_obj_align(note, LV_ALIGN_TOP_MID, 0, 162);
-
-    // Memory / build info
-    lv_obj_t* info = lv_label_create(scr);
-    lv_label_set_text_fmt(info, "free heap %u KB   build %s %s",
-                          (unsigned)(ESP.getFreeHeap() / 1024), __DATE__, __TIME__);
-    lv_obj_set_style_text_color(info, lv_color_hex(0x666677), LV_PART_MAIN);
-    lv_obj_set_style_text_font(info, &lv_font_montserrat_12, LV_PART_MAIN);
-    lv_obj_align(info, LV_ALIGN_BOTTOM_MID, 0, -6);
+    if (out_title) *out_title = lbl;
 }
 
-// -----------------------------------------------------------------------------
-void setup() {
-    Serial.begin(115200);
-    delay(400);
+static void show_screen(lv_obj_t* which) {
+    lv_obj_t* all[4] = { s_home, s_browse, s_settings, s_slide };
+    for (int i = 0; i < 4; i++) {
+        if (!all[i]) continue;
+        if (all[i] == which) lv_obj_clear_flag(all[i], LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_add_flag(all[i], LV_OBJ_FLAG_HIDDEN);
+    }
+}
 
-    Serial.println("\n==============================================");
-    Serial.println("  CYD bring-up  ·  ESP32-2432S028R");
-    Serial.println("==============================================");
+// =============================================================================
+// Images / slideshow
+// =============================================================================
+static bool draw_remote_image(const char* url) {
+    const char* dot = strrchr(url, '.');
+    if (!dot) return false;
 
-    Serial.printf("[SYS] CPU %lu MHz | flash %lu MB | heap %u KB | PSRAM %u KB\n",
-                  (unsigned long)getCpuFrequencyMhz(),
-                  (unsigned long)(ESP.getFlashChipSize() / (1024 * 1024)),
-                  (unsigned)(ESP.getFreeHeap() / 1024),
-                  (unsigned)(ESP.getPsramSize() / 1024));
+    if (strcasecmp(dot, ".jpg") == 0 || strcasecmp(dot, ".jpeg") == 0) {
+        return tft.drawJpgUrl(url, 0, 0, SCR_W, SCR_H, 0, 0, 1.0f);
+    } else if (strcasecmp(dot, ".png") == 0) {
+        return tft.drawPngUrl(url, 0, 0, SCR_W, SCR_H, 0, 0, 1.0f);
+    } else if (strcasecmp(dot, ".bmp") == 0) {
+        return tft.drawBmpUrl(url, 0, 0, SCR_W, SCR_H, 0, 0, 1.0f);
+    }
+    return false;
+}
 
-    // RGB LED off (active LOW on most CYD builds)
-    pinMode(PIN_RGB_LED_R, OUTPUT);
-    pinMode(PIN_RGB_LED_G, OUTPUT);
-    pinMode(PIN_RGB_LED_B, OUTPUT);
-    digitalWrite(PIN_RGB_LED_R, HIGH);
-    digitalWrite(PIN_RGB_LED_G, HIGH);
-    digitalWrite(PIN_RGB_LED_B, HIGH);
+static int slideshow_collect(int* idxs, int cap) {
+    int n = 0;
+    for (int i = 0; i < s_entry_count && n < cap; i++) {
+        if (!s_entries[i].is_dir && rd_is_image(s_entries[i].name)) idxs[n++] = i;
+    }
+    return n;
+}
 
-    // Display
-    tft.init();
-    tft.setRotation(1);            // landscape 320x240
-    tft.setBrightness(200);
-    tft.fillScreen(TFT_BLACK);
-    Serial.printf("[TFT] ILI9341 %ldx%ld\n", (long)tft.width(), (long)tft.height());
+static void slideshow_show_current(void) {
+    int idxs[RD_MAX_ENTRIES];
+    int n = slideshow_collect(idxs, RD_MAX_ENTRIES);
+    if (n == 0) return;
 
-    // Touch sanity check
-    Serial.printf("[TOUCH] XPT2046 cs=%d irq=%d\n", TOUCH_PIN_CS, TOUCH_PIN_IRQ);
+    if (s_slide_idx >= n) s_slide_idx = 0;
+    int ei = idxs[s_slide_idx];
 
-    // LVGL
-    lv_init();
+    Serial.printf("[SLIDE] %d/%d %s\n", s_slide_idx + 1, n, s_entries[ei].name);
 
-    s_buf1 = (lv_color_t*)heap_caps_malloc(LV_BUF_PIXELS * sizeof(lv_color_t),
-                                           MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-    s_buf2 = (lv_color_t*)heap_caps_malloc(LV_BUF_PIXELS * sizeof(lv_color_t),
-                                           MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-    if (!s_buf1) {
-        Serial.println("[LVGL] draw buffer allocation failed!");
+    if (!draw_remote_image(s_entries[ei].url)) {
+        Serial.println("[SLIDE] draw failed");
+    }
+    s_slide_last = millis();
+}
+
+static void slideshow_close_cb(lv_event_t* e) {
+    (void)e;
+    s_slide_active = false;
+    lv_obj_add_flag(s_slide, LV_OBJ_FLAG_HIDDEN);
+    show_screen(s_browse);
+    lv_obj_invalidate(lv_scr_act());
+}
+
+static void slideshow_start(int entry_idx) {
+    if (!s_slide) return;
+
+    int idxs[RD_MAX_ENTRIES];
+    int n = slideshow_collect(idxs, RD_MAX_ENTRIES);
+    if (n == 0) return;
+
+    s_slide_idx = 0;
+    for (int i = 0; i < n; i++) {
+        if (idxs[i] == entry_idx) { s_slide_idx = i; break; }
+    }
+
+    s_slide_active = true;
+    lv_obj_clear_flag(s_slide, LV_OBJ_FLAG_HIDDEN);
+    slideshow_show_current();
+}
+
+// =============================================================================
+// Music
+// =============================================================================
+static void update_player_ui(void) {
+    if (s_lbl_pp_icon) lv_label_set_text(s_lbl_pp_icon, s_playing ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
+    if (s_lbl_audio_state) lv_label_set_text(s_lbl_audio_state, s_playing ? "streaming" : "stopped");
+}
+
+static void start_stream(const char* url, const char* name) {
+    strncpy(s_play_url, url, sizeof(s_play_url) - 1);
+    s_play_url[sizeof(s_play_url) - 1] = '\0';
+    strncpy(s_play_name, name ? name : "", sizeof(s_play_name) - 1);
+    s_play_name[sizeof(s_play_name) - 1] = '\0';
+
+    if (s_lbl_now) lv_label_set_text(s_lbl_now, s_play_name);
+
+    s_playing = ap_play_url(s_play_url);
+    update_player_ui();
+}
+
+static void audio_event(int event) {
+    // Runs in the decoder task context: only flip a flag here.
+    s_playing = false;
+    Serial.printf("[AP] event %d\n", event);
+}
+
+// =============================================================================
+// Browsing
+// =============================================================================
+static void browse_render(void);
+
+static void back_to_home_cb(lv_event_t* e) {
+    (void)e;
+    ap_stop();
+    s_playing = false;
+    s_slide_active = false;
+    if (s_slide) lv_obj_add_flag(s_slide, LV_OBJ_FLAG_HIDDEN);
+    show_screen(s_home);
+}
+
+static void browse_back_cb(lv_event_t* e) {
+    (void)e;
+
+    size_t root_len = strlen(s_cfg.server);
+    size_t cur_len  = strlen(s_dir_url);
+
+    if (cur_len <= root_len + 1) {
+        show_screen(s_home);
         return;
     }
-    lv_disp_draw_buf_init(&s_draw_buf, s_buf1, s_buf2, LV_BUF_PIXELS);
 
-    static lv_disp_drv_t disp_drv;
-    lv_disp_drv_init(&disp_drv);
-    disp_drv.hor_res  = tft.width();
-    disp_drv.ver_res  = tft.height();
-    disp_drv.flush_cb = disp_flush_cb;
-    disp_drv.draw_buf = &s_draw_buf;
-    lv_disp_drv_register(&disp_drv);
+    char up[sizeof(s_dir_url)];
+    strncpy(up, s_dir_url, sizeof(up) - 1);
+    up[sizeof(up) - 1] = '\0';
 
-    static lv_indev_drv_t indev_drv;
-    lv_indev_drv_init(&indev_drv);
-    indev_drv.type    = LV_INDEV_TYPE_POINTER;
-    indev_drv.read_cb = touch_read_cb;
-    lv_indev_drv_register(&indev_drv);
+    char* slash = strrchr(up, '/');
+    if (slash && slash != up) *slash = '\0';
 
-    build_ui();
+    size_t l = strlen(up);
+    if (l && up[l - 1] != '/' && l + 1 < sizeof(up)) {
+        up[l] = '/';
+        up[l + 1] = '\0';
+    }
+
+    if (strncmp(up, s_cfg.server, root_len) != 0) {
+        strncpy(up, s_cfg.server, sizeof(up) - 1);
+        up[sizeof(up) - 1] = '\0';
+    }
+
+    strncpy(s_dir_url, up, sizeof(s_dir_url) - 1);
+    s_dir_url[sizeof(s_dir_url) - 1] = '\0';
+    browse_render();
+}
+
+static void entry_click_cb(lv_event_t* e) {
+    int i = (int)(intptr_t)lv_event_get_user_data(e);
+    if (i < 0 || i >= s_entry_count) return;
+
+    rd_entry_t* en = &s_entries[i];
+
+    if (en->is_dir) {
+        strncpy(s_dir_url, en->url, sizeof(s_dir_url) - 1);
+        s_dir_url[sizeof(s_dir_url) - 1] = '\0';
+        browse_render();
+        return;
+    }
+
+    if (s_mode == MODE_MUSIC) start_stream(en->url, en->name);
+    else                       slideshow_start(i);
+}
+
+static void browse_render(void) {
+    if (!s_list) return;
+    lv_obj_clean(s_list);
+
+    if (s_lbl_browse_title) {
+        lv_label_set_text(s_lbl_browse_title, s_mode == MODE_MUSIC ? "Music" : "Images");
+    }
+
+    if (!net_is_connected()) {
+        lv_obj_t* b = lv_list_add_btn(s_list, LV_SYMBOL_WARNING, "WiFi offline");
+        lv_obj_set_style_text_color(b, lv_color_hex(0xFFAA00), LV_PART_MAIN);
+        lv_obj_t* b2 = lv_list_add_btn(s_list, LV_SYMBOL_SETTINGS, " open Settings");
+        lv_obj_set_style_text_color(b2, lv_color_hex(0xAAAAAA), LV_PART_MAIN);
+        return;
+    }
+
+    s_entry_count = rd_list(s_dir_url, s_entries, RD_MAX_ENTRIES);
+
+    int shown = 0;
+    for (int i = 0; i < s_entry_count; i++) {
+        bool wanted;
+        if (s_entries[i].is_dir) wanted = !s_entries[i].is_parent;
+        else wanted = (s_mode == MODE_MUSIC) ? rd_is_audio(s_entries[i].name)
+                                             : rd_is_image(s_entries[i].name);
+        if (!wanted) continue;
+
+        char line[80];
+        if (s_entries[i].is_dir) {
+            snprintf(line, sizeof(line), " %s/", s_entries[i].name);
+        } else if (s_entries[i].size_bytes) {
+            snprintf(line, sizeof(line), " %s  %luK", s_entries[i].name,
+                     (unsigned long)(s_entries[i].size_bytes / 1024));
+        } else {
+            snprintf(line, sizeof(line), " %s", s_entries[i].name);
+        }
+
+        const char* sym = s_entries[i].is_dir
+                            ? LV_SYMBOL_DIRECTORY
+                            : (s_mode == MODE_MUSIC ? LV_SYMBOL_AUDIO : LV_SYMBOL_IMAGE);
+
+        lv_obj_t* b = lv_list_add_btn(s_list, sym, line);
+        lv_obj_set_style_text_color(b,
+                                    s_entries[i].is_dir ? lv_color_hex(0x00E5FF)
+                                                        : lv_color_hex(0xE8E8F0),
+                                    LV_PART_MAIN);
+        lv_obj_set_style_text_font(b, &lv_font_montserrat_12, LV_PART_MAIN);
+        lv_obj_add_event_cb(b, entry_click_cb, LV_EVENT_CLICKED, (void*)(intptr_t)i);
+        shown++;
+    }
+
+    if (shown == 0) {
+        lv_obj_t* b = lv_list_add_btn(s_list, LV_SYMBOL_FILE,
+                                      s_mode == MODE_MUSIC ? " no audio here" : " no images here");
+        lv_obj_set_style_text_color(b, lv_color_hex(0x888899), LV_PART_MAIN);
+    }
+}
+
+static void open_browse(browse_mode_t mode) {
+    s_mode = mode;
+    strncpy(s_dir_url, s_cfg.server, sizeof(s_dir_url) - 1);
+    s_dir_url[sizeof(s_dir_url) - 1] = '\0';
+    show_screen(s_browse);
+    browse_render();
+}
+
+// =============================================================================
+// Settings
+// =============================================================================
+static void refresh_settings_labels(void) {
+    if (s_lbl_ssid) lv_label_set_text(s_lbl_ssid, s_edit_ssid[0] ? s_edit_ssid : "(not set)");
+    if (s_lbl_pass) lv_label_set_text(s_lbl_pass, s_edit_pass[0] ? "********" : "(not set)");
+    if (s_lbl_srv)  lv_label_set_text(s_lbl_srv, s_edit_srv);
+}
+
+static void edit_close(void) {
+    if (s_edit_modal) {
+        lv_obj_del(s_edit_modal);
+        s_edit_modal = nullptr;
+    }
+    s_edit_target = nullptr;
+}
+
+static void kb_event_cb(lv_event_t* e) {
+    lv_event_code_t code = lv_event_get_code(e);
+    lv_obj_t* kb = lv_event_get_target(e);
+
+    if (code == LV_EVENT_READY) {
+        lv_obj_t* ta = lv_keyboard_get_textarea(kb);
+        if (ta && s_edit_target && s_edit_cap) {
+            const char* txt = lv_textarea_get_text(ta);
+            strncpy(s_edit_target, txt ? txt : "", s_edit_cap - 1);
+            s_edit_target[s_edit_cap - 1] = '\0';
+        }
+        edit_close();
+        refresh_settings_labels();
+    } else if (code == LV_EVENT_CANCEL) {
+        edit_close();
+    } else if (code == LV_EVENT_VALUE_CHANGED) {
+        lv_obj_t* ta = lv_keyboard_get_textarea(kb);
+        if (ta) lv_textarea_set_cursor_pos(ta, LV_TEXTAREA_CURSOR_LAST);
+    }
+}
+
+static void edit_field(const char* title, char* buf, size_t cap, bool password) {
+    edit_close();
+
+    s_edit_target = buf;
+    s_edit_cap = cap;
+
+    s_edit_modal = lv_obj_create(lv_scr_act());
+    lv_obj_set_size(s_edit_modal, SCR_W, SCR_H);
+    lv_obj_set_pos(s_edit_modal, 0, 0);
+    lv_obj_set_style_bg_color(s_edit_modal, lv_color_hex(0x101014), LV_PART_MAIN);
+    lv_obj_set_style_border_width(s_edit_modal, 0, LV_PART_MAIN);
+    lv_obj_set_style_radius(s_edit_modal, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(s_edit_modal, 4, LV_PART_MAIN);
+    lv_obj_clear_flag(s_edit_modal, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t* lbl = lv_label_create(s_edit_modal);
+    lv_label_set_text(lbl, title);
+    lv_obj_set_style_text_color(lbl, lv_color_hex(0x00E5FF), LV_PART_MAIN);
+    lv_obj_set_style_text_font(lbl, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_align(lbl, LV_ALIGN_TOP_LEFT, 4, 2);
+
+    lv_obj_t* ta = lv_textarea_create(s_edit_modal);
+    lv_obj_set_size(ta, SCR_W - 16, 36);
+    lv_obj_align(ta, LV_ALIGN_TOP_MID, 0, 20);
+    lv_textarea_set_one_line(ta, true);
+    lv_textarea_set_password_mode(ta, password);
+    lv_textarea_set_max_length(ta, (uint16_t)(cap - 1));
+    lv_textarea_set_text(ta, buf);
+
+    lv_obj_t* kb = lv_keyboard_create(s_edit_modal);
+    lv_obj_set_size(kb, SCR_W, 200);
+    lv_obj_align(kb, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_keyboard_set_textarea(kb, ta);
+    lv_obj_add_event_cb(kb, kb_event_cb, LV_EVENT_ALL, NULL);
+}
+
+static void row_ssid_cb(lv_event_t* e)   { (void)e; edit_field("WiFi SSID", s_edit_ssid, NET_SSID_LEN, false); }
+static void row_pass_cb(lv_event_t* e)   { (void)e; edit_field("WiFi Password", s_edit_pass, NET_PASS_LEN, true); }
+static void row_srv_cb(lv_event_t* e)    { (void)e; edit_field("Server URL", s_edit_srv, NET_SERVER_LEN, false); }
+
+static lv_obj_t* mk_row(lv_obj_t* parent, const char* label, lv_event_cb_t cb, int y,
+                        lv_obj_t** out_value) {
+    lv_obj_t* row = lv_btn_create(parent);
+    lv_obj_set_size(row, SCR_W - 16, 38);
+    lv_obj_align(row, LV_ALIGN_TOP_LEFT, 8, y);
+    lv_obj_set_style_radius(row, 8, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(row, lv_color_hex(0x1A1A22), LV_PART_MAIN);
+    lv_obj_add_event_cb(row, cb, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t* l = lv_label_create(row);
+    lv_label_set_text(l, label);
+    lv_obj_set_style_text_color(l, lv_color_hex(0x777788), LV_PART_MAIN);
+    lv_obj_set_style_text_font(l, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_align(l, LV_ALIGN_TOP_LEFT, 4, 1);
+
+    lv_obj_t* v = lv_label_create(row);
+    lv_label_set_text(v, "");
+    lv_label_set_long_mode(v, LV_LABEL_LONG_SCROLL_CIRCULAR);
+    lv_obj_set_width(v, SCR_W - 32);
+    lv_obj_set_style_text_color(v, lv_color_hex(0xE8E8F0), LV_PART_MAIN);
+    lv_obj_set_style_text_font(v, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_align(v, LV_ALIGN_BOTTOM_LEFT, 4, -1);
+
+    if (out_value) *out_value = v;
+    return row;
+}
+
+static void save_and_connect_cb(lv_event_t* e) {
+    (void)e;
+
+    strncpy(s_cfg.ssid, s_edit_ssid, NET_SSID_LEN - 1);
+    s_cfg.ssid[NET_SSID_LEN - 1] = '\0';
+    strncpy(s_cfg.pass, s_edit_pass, NET_PASS_LEN - 1);
+    s_cfg.pass[NET_PASS_LEN - 1] = '\0';
+    strncpy(s_cfg.server, s_edit_srv, NET_SERVER_LEN - 1);
+    s_cfg.server[NET_SERVER_LEN - 1] = '\0';
+
+    net_config_save(&s_cfg);
+
+    if (s_lbl_net) lv_label_set_text(s_lbl_net, "connecting...");
+    bool ok = net_connect(&s_cfg, 15000);
+    if (s_lbl_net) lv_label_set_text(s_lbl_net, ok ? net_ip_string() : "WiFi failed");
+}
+
+static void interval_cb(lv_event_t* e) {
+    lv_obj_t* sl = lv_event_get_target(e);
+    s_cfg.slide_sec = (uint16_t)lv_slider_get_value(sl);
+    net_config_save(&s_cfg);
+}
+
+static void build_settings(void) {
+    s_settings = mk_screen();
+    mk_topbar(s_settings, "Settings", back_to_home_cb, NULL);
+
+    strncpy(s_edit_ssid, s_cfg.ssid, NET_SSID_LEN - 1);
+    strncpy(s_edit_pass, s_cfg.pass, NET_PASS_LEN - 1);
+    strncpy(s_edit_srv,  s_cfg.server, NET_SERVER_LEN - 1);
+
+    mk_row(s_settings, "WiFi SSID", row_ssid_cb, TOP_H + 30, &s_lbl_ssid);
+    mk_row(s_settings, "WiFi Password", row_pass_cb, TOP_H + 72, &s_lbl_pass);
+    mk_row(s_settings, "Server URL", row_srv_cb, TOP_H + 114, &s_lbl_srv);
+
+    s_lbl_net = lv_label_create(s_settings);
+    lv_label_set_text(s_lbl_net, net_is_connected() ? net_ip_string() : "offline");
+    lv_obj_set_style_text_color(s_lbl_net, lv_color_hex(0x777788), LV_PART_MAIN);
+    lv_obj_set_style_text_font(s_lbl_net, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_align(s_lbl_net, LV_ALIGN_TOP_LEFT, 10, TOP_H + 154);
+
+    lv_obj_t* sl = lv_label_create(s_settings);
+    lv_label_set_text_fmt(sl, "slide interval: %us", (unsigned)s_cfg.slide_sec);
+    lv_obj_set_style_text_color(sl, lv_color_hex(0xCCCCDD), LV_PART_MAIN);
+    lv_obj_set_style_text_font(sl, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_align(sl, LV_ALIGN_TOP_LEFT, 10, TOP_H + 172);
+
+    lv_obj_t* iv = lv_slider_create(s_settings);
+    lv_obj_set_size(iv, SCR_W - 24, 10);
+    lv_obj_align(iv, LV_ALIGN_TOP_LEFT, 12, TOP_H + 190);
+    lv_slider_set_range(iv, 3, 60);
+    lv_slider_set_value(iv, s_cfg.slide_sec, LV_ANIM_OFF);
+    lv_obj_set_style_bg_color(iv, lv_color_hex(0x00E5FF), LV_PART_INDICATOR);
+    lv_obj_add_event_cb(iv, interval_cb, LV_EVENT_VALUE_CHANGED, NULL);
+
+    lv_obj_t* save = lv_btn_create(s_settings);
+    lv_obj_set_size(save, SCR_W - 24, 40);
+    lv_obj_align(save, LV_ALIGN_TOP_LEFT, 12, TOP_H + 212);
+    lv_obj_set_style_radius(save, 10, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(save, lv_color_hex(0x005F73), LV_PART_MAIN);
+    lv_obj_add_event_cb(save, save_and_connect_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t* svl = lv_label_create(save);
+    lv_label_set_text(svl, LV_SYMBOL_SAVE "  Save & Connect");
+    lv_obj_center(svl);
+
+    lv_obj_t* hint = lv_label_create(s_settings);
+    lv_label_set_text(hint, "PC: python3 -m http.server 8000 --directory media");
+    lv_obj_set_style_text_color(hint, lv_color_hex(0x666677), LV_PART_MAIN);
+    lv_obj_set_style_text_font(hint, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_align(hint, LV_ALIGN_BOTTOM_LEFT, 6, -4);
+
+    refresh_settings_labels();
+}
+
+// =============================================================================
+// Home + browse + slideshow screens
+// =============================================================================
+static void home_music_cb(lv_event_t* e)    { (void)e; open_browse(MODE_MUSIC); }
+static void home_images_cb(lv_event_t* e)   { (void)e; open_browse(MODE_IMAGES); }
+static void home_settings_cb(lv_event_t* e) { (void)e; show_screen(s_settings); }
+
+static void build_home(void) {
+    s_home = mk_screen();
+    mk_topbar(s_home, "CYD Media", NULL, NULL);
+
+    const char* names[3] = { "Music", "Images", "Settings" };
+    const char* syms[3]  = { LV_SYMBOL_AUDIO, LV_SYMBOL_IMAGE, LV_SYMBOL_SETTINGS };
+    lv_event_cb_t cbs[3] = { home_music_cb, home_images_cb, home_settings_cb };
+
+    for (int i = 0; i < 3; i++) {
+        lv_obj_t* b = lv_btn_create(s_home);
+        lv_obj_set_size(b, SCR_W - 40, 54);
+        lv_obj_align(b, LV_ALIGN_TOP_MID, 0, 56 + i * 66);
+        lv_obj_set_style_radius(b, 10, LV_PART_MAIN);
+        lv_obj_set_style_bg_color(b, lv_color_hex(0x1A1A22), LV_PART_MAIN);
+        lv_obj_set_style_border_color(b, lv_color_hex(0x00E5FF), LV_PART_MAIN);
+        lv_obj_set_style_border_width(b, 1, LV_PART_MAIN);
+        lv_obj_add_event_cb(b, cbs[i], LV_EVENT_CLICKED, NULL);
+
+        lv_obj_t* l = lv_label_create(b);
+        lv_label_set_text_fmt(l, "%s  %s", syms[i], names[i]);
+        lv_obj_set_style_text_color(l, lv_color_hex(0xE8E8F0), LV_PART_MAIN);
+        lv_obj_set_style_text_font(l, &lv_font_montserrat_14, LV_PART_MAIN);
+        lv_obj_center(l);
+    }
+}
+
+static void playpause_cb(lv_event_t* e) {
+    (void)e;
+    if (s_playing) {
+        ap_stop();
+        s_playing = false;
+    } else if (s_play_url[0]) {
+        s_playing = ap_play_url(s_play_url);
+    }
+    update_player_ui();
+}
+
+static void stop_cb(lv_event_t* e) {
+    (void)e;
+    ap_stop();
+    s_playing = false;
+    update_player_ui();
+}
+
+static void volume_cb(lv_event_t* e) {
+    lv_obj_t* sl = lv_event_get_target(e);
+    uint8_t v = (uint8_t)lv_slider_get_value(sl);
+    s_cfg.volume = v;
+    ap_set_volume(v);
+    net_config_save(&s_cfg);
+}
+
+static void build_browse(void) {
+    s_browse = mk_screen();
+    mk_topbar(s_browse, "Browsing", browse_back_cb, &s_lbl_browse_title);
+
+    s_list = lv_list_create(s_browse);
+    lv_obj_set_size(s_list, SCR_W, SCR_H - TOP_H - BAR_H);
+    lv_obj_align(s_list, LV_ALIGN_TOP_MID, 0, TOP_H);
+    lv_obj_set_style_bg_color(s_list, lv_color_hex(0x101014), LV_PART_MAIN);
+    lv_obj_set_style_border_width(s_list, 0, LV_PART_MAIN);
+    lv_obj_set_style_radius(s_list, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(s_list, 2, LV_PART_MAIN);
+
+    // fixed player dock
+    lv_obj_t* dock = lv_obj_create(s_browse);
+    lv_obj_set_size(dock, SCR_W, BAR_H);
+    lv_obj_align(dock, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_obj_set_style_bg_color(dock, lv_color_hex(0x1A1A22), LV_PART_MAIN);
+    lv_obj_set_style_border_width(dock, 0, LV_PART_MAIN);
+    lv_obj_set_style_radius(dock, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(dock, 2, LV_PART_MAIN);
+    lv_obj_clear_flag(dock, LV_OBJ_FLAG_SCROLLABLE);
+
+    s_lbl_now = lv_label_create(dock);
+    lv_label_set_text(s_lbl_now, "nothing playing");
+    lv_label_set_long_mode(s_lbl_now, LV_LABEL_LONG_SCROLL_CIRCULAR);
+    lv_obj_set_width(s_lbl_now, SCR_W - 8);
+    lv_obj_set_style_text_color(s_lbl_now, lv_color_hex(0xCCCCDD), LV_PART_MAIN);
+    lv_obj_set_style_text_font(s_lbl_now, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_align(s_lbl_now, LV_ALIGN_TOP_LEFT, 4, 0);
+
+    lv_obj_t* pp = lv_btn_create(dock);
+    lv_obj_set_size(pp, 38, 30);
+    lv_obj_align(pp, LV_ALIGN_BOTTOM_LEFT, 2, 0);
+    lv_obj_set_style_radius(pp, 15, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(pp, lv_color_hex(0x00E5FF), LV_PART_MAIN);
+    lv_obj_add_event_cb(pp, playpause_cb, LV_EVENT_CLICKED, NULL);
+    s_lbl_pp_icon = lv_label_create(pp);
+    lv_label_set_text(s_lbl_pp_icon, LV_SYMBOL_PLAY);
+    lv_obj_set_style_text_color(s_lbl_pp_icon, lv_color_hex(0x000000), LV_PART_MAIN);
+    lv_obj_center(s_lbl_pp_icon);
+
+    lv_obj_t* stopb = lv_btn_create(dock);
+    lv_obj_set_size(stopb, 30, 30);
+    lv_obj_align(stopb, LV_ALIGN_BOTTOM_LEFT, 44, 0);
+    lv_obj_set_style_radius(stopb, 15, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(stopb, lv_color_hex(0x2A2A36), LV_PART_MAIN);
+    lv_obj_add_event_cb(stopb, stop_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t* sl2 = lv_label_create(stopb);
+    lv_label_set_text(sl2, LV_SYMBOL_STOP);
+    lv_obj_center(sl2);
+
+    s_lbl_audio_state = lv_label_create(dock);
+    lv_label_set_text(s_lbl_audio_state, "stopped");
+    lv_obj_set_style_text_color(s_lbl_audio_state, lv_color_hex(0x777788), LV_PART_MAIN);
+    lv_obj_set_style_text_font(s_lbl_audio_state, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_align(s_lbl_audio_state, LV_ALIGN_BOTTOM_LEFT, 80, -2);
+
+    lv_obj_t* vol = lv_slider_create(dock);
+    lv_obj_set_size(vol, SCR_W - 140, 8);
+    lv_obj_align(vol, LV_ALIGN_BOTTOM_RIGHT, -6, -6);
+    lv_slider_set_range(vol, 0, 100);
+    lv_slider_set_value(vol, s_cfg.volume, LV_ANIM_OFF);
+    lv_obj_set_style_bg_color(vol, lv_color_hex(0x00E5FF), LV_PART_INDICATOR);
+    lv_obj_add_event_cb(vol, volume_cb, LV_EVENT_VALUE_CHANGED, NULL);
+}
+
+static void build_slideshow(void) {
+    s_slide = lv_obj_create(lv_scr_act());
+    lv_obj_set_size(s_slide, SCR_W, SCR_H);
+    lv_obj_set_pos(s_slide, 0, 0);
+    lv_obj_set_style_bg_color(s_slide, lv_color_hex(0x000000), LV_PART_MAIN);
+    lv_obj_set_style_border_width(s_slide, 0, LV_PART_MAIN);
+    lv_obj_set_style_radius(s_slide, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(s_slide, 0, LV_PART_MAIN);
+    lv_obj_clear_flag(s_slide, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(s_slide, slideshow_close_cb, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t* hint = lv_label_create(s_slide);
+    lv_label_set_text(hint, "tap to stop");
+    lv_obj_set_style_text_color(hint, lv_color_hex(0x333333), LV_PART_MAIN);
+    lv_obj_set_style_text_font(hint, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_align(hint, LV_ALIGN_BOTTOM_RIGHT, -6, -4);
+
+    lv_obj_add_flag(s_slide, LV_OBJ_FLAG_HIDDEN);
+}
+
+// =============================================================================
+// setup / loop
+// =============================================================================
+void setup() {
+    Serial.begin(115200);
+    delay(300);
+    Serial.println("\n=== CYD network media client ===");
+
+    net_config_load(&s_cfg);
+    ap_set_volume(s_cfg.volume);
+    ap_init();
+    ap_set_event_cb(audio_event);
+
+    tft.init();
+    tft.setRotation(0);          // portrait 240x320 reads better for lists
+    tft.setBrightness(200);
+    tft.fillScreen(TFT_BLACK);
+    Serial.printf("[TFT] %ldx%ld\n", (long)tft.width(), (long)tft.height());
+
+    lv_init();
+    lv_color_t* b1 = (lv_color_t*)heap_caps_malloc(SCR_W * 20 * sizeof(lv_color_t),
+                                                   MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    lv_color_t* b2 = (lv_color_t*)heap_caps_malloc(SCR_W * 20 * sizeof(lv_color_t),
+                                                   MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    if (!b1) {
+        Serial.println("[LVGL] buffer alloc failed");
+        return;
+    }
+    static lv_disp_draw_buf_t draw_buf;
+    lv_disp_draw_buf_init(&draw_buf, b1, b2, SCR_W * 20);
+
+    static lv_disp_drv_t dd;
+    lv_disp_drv_init(&dd);
+    dd.hor_res  = tft.width();
+    dd.ver_res  = tft.height();
+    dd.flush_cb = disp_flush_cb;
+    dd.draw_buf = &draw_buf;
+    lv_disp_drv_register(&dd);
+
+    static lv_indev_drv_t id;
+    lv_indev_drv_init(&id);
+    id.type    = LV_INDEV_TYPE_POINTER;
+    id.read_cb = touch_read_cb;
+    lv_indev_drv_register(&id);
+
+    build_home();
+    build_browse();
+    build_settings();
+    build_slideshow();
+    show_screen(s_home);
+
+    bool ok = net_connect(&s_cfg, 12000);
+    if (ok) {
+        if (s_lbl_net) lv_label_set_text(s_lbl_net, net_ip_string());
+        Serial.printf("[NET] IP %s\n", net_ip_string());
+    } else {
+        Serial.println("[NET] offline - configure in Settings");
+    }
+
     Serial.println("[UI] ready");
 }
 
 void loop() {
     lv_timer_handler();
+
+    if (s_slide_active) {
+        uint32_t dwell = (uint32_t)s_cfg.slide_sec * 1000UL;
+        if (dwell < 3000UL) dwell = 3000UL;
+        if (millis() - s_slide_last >= dwell) {
+            int idxs[RD_MAX_ENTRIES];
+            int n = slideshow_collect(idxs, RD_MAX_ENTRIES);
+            if (n > 0) {
+                s_slide_idx = (s_slide_idx + 1) % n;
+                slideshow_show_current();
+            }
+        }
+    }
+
     delay(5);
 }
