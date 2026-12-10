@@ -890,6 +890,18 @@ static void settings_row_cb(lv_event_t* e) {
             settings_rebuild();
             break;
         }
+        case ROW_DIAG: {
+            if (!s_diag_busy) {
+                s_diag_busy = true;
+                if (xTaskCreatePinnedToCore(diag_task, "diag", 4096, nullptr, 1, nullptr, 0) != pdPASS) {
+                    Serial.println("[DIAG] task create failed");
+                    s_diag_busy = false;
+                } else {
+                    Serial.println("[DIAG] running net test, see the serial log");
+                }
+            }
+            break;
+        }
         default: break;
     }
 }
