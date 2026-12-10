@@ -83,6 +83,12 @@ bool vault_change_master(const char* new_master);
 // Diagnostics
 uint32_t vault_iterations(void);
 
+// Idle tracking for the auto-lock: any interaction (touch or an authenticated web
+// request) calls vault_touch(); the UI locks the vault when vault_idle_ms() exceeds
+// its threshold.
+void     vault_touch(void);
+uint32_t vault_idle_ms(void);
+
 #ifdef __cplusplus
 }
 #endif

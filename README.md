@@ -20,6 +20,28 @@ an on-screen SSID/password so it can be configured from a phone.
 Everything board-specific lives in `include/pin_config.h` and `include/LGFX_CYD.h`, carried over
 from the earlier media-player work on this branch.
 
+## Web interface
+
+The device serves a management UI on **port 80 in both modes** — at its LAN address when joined,
+or at `http://192.168.4.1/` in AP mode. Nothing to install; it works from a phone.
+
+| Page | What it does |
+| :--- | :--- |
+| `/` | unlock form, then the entry list (name, username, note preview) |
+| `/new`, `/edit?id=N` | create or edit an entry: name, username, password, **notes**; the password field has a show toggle |
+| `/save`, `/delete` | write or remove an entry (re-encrypts the file) |
+| `/lock` | lock the vault and drop the browser session |
+| `/wifi` | scan and join a network, rename/re-key the access point, forget the saved network |
+
+A browser must unlock the vault itself, even when it is already open on the touchscreen: the
+session is a random 64-bit token in an `HttpOnly` cookie, expiring after 10 minutes of inactivity.
+Browser requests count as activity, so the 120 s auto-lock does not close the vault under you
+while you are editing.
+
+> **Transport warning:** the page is plain HTTP. On a shared network the master password crosses
+> the air unencrypted — use the access-point mode or the touchscreen for that. This is a LAN
+> appliance, not an internet service; do not port-forward it.
+
 ## Security design
 
 **What it protects against:** someone who takes the SD card out of the device, or finds the file
@@ -34,7 +56,8 @@ device, not a hardware security module.
 | Cipher | AES-256-CBC, PKCS#7 padding, **fresh random IV on every save** |
 | Key derivation | PBKDF2-HMAC-SHA256, 12,000 iterations, 16-byte random salt per vault |
 | Key split | 64 bytes from PBKDF2 → 32-byte AES key + 32-byte HMAC key |
-| Integrity | HMAC-SHA256 over header **and** ciphertext (encrypt-then-MAC) — a wrong master password and a tampered file give the same answer, so there is no oracle |
+| Password check | a fixed test block is encrypted with the vault key and stored as a **verifier**; unlock decrypts it and compares. If it is not exactly the expected plaintext, the master password is wrong |
+| Integrity | HMAC-SHA256 over header **and** ciphertext (encrypt-then-MAC), so a truncated or tampered file is rejected too |
 | Memory | decrypted entries live only in RAM, wiped with `volatile` writes on lock; keys wiped on lock; auto-lock after **120 s** without touch |
 | On screen | password fields masked; entry passwords masked until **Reveal** is tapped |
 | Stored elsewhere | nothing — no copy of the master password, and NVS holds only WiFi settings |
@@ -45,13 +68,16 @@ reaches the decoder.
 ### File format (`/passwords/vault.enc`)
 
 ```
-[0]  magic      8   "CYDPWM01"
+[0]  magic      8   "CYDPWM02"  ("01" files are still readable and upgrade on next save)
 [8]  iterations 4   PBKDF2 rounds (LE)
 [12] salt      16   random, written once at creation
 [28] iv        16   random, new on every save
-[44] hmac      32   HMAC-SHA256 over bytes 0..43 + ciphertext
-[76] ciphertext     AES-256-CBC(PKCS#7) of "name<TAB>user<TAB>pass<TAB>note" lines
+[44] hmac      32   HMAC-SHA256 over bytes 0..91 + ciphertext
+[76] verifier  16   AES-256-CBC of the fixed test block, with an IV derived from the MAC key
+[92] ciphertext     AES-256-CBC(PKCS#7) of "name<TAB>user<TAB>pass<TAB>note" lines
 ```
+
+The verifier is a second derived IV (HMAC of a constant) so the data IV is never reused.
 
 ## First run
 
@@ -162,6 +188,7 @@ Flash: 56.2% (1,767,983 / 3,145,728)
 | `include/LGFX_CYD.h` | LovyanGFX panel + XPT2046 configuration |
 | `include/vault.h`, `src/vault.cpp` | SD storage, PBKDF2/AES/HMAC, encrypted file I/O |
 | `include/wifi_portal.h`, `src/wifi_portal.cpp` | NVS credentials, STA connect, AP setup portal, on-device scan/join, AP credential editing |
+| `include/web_ui.h`, `src/web_ui.cpp` | HTTP management interface (vault + network), session cookie |
 | `src/main.cpp` | LVGL UI and task wiring |
 
 ## Notes and limits
@@ -176,4 +203,6 @@ Flash: 56.2% (1,767,983 / 3,145,728)
   so there is no third party on the path.
 * Not implemented yet: search, categories, import/export, and changing the master password from
   the UI (`vault_change_master()` exists but has no screen).
+* A web unlock also leaves the vault open on the touchscreen (one vault, one state). The session
+  cookie controls *web* access only.
 * The crypto path is compile-verified only — the first real unlock on hardware is the test.

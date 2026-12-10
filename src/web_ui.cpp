@@ -1,0 +1,462 @@
+#include "web_ui.h"
+#include "vault.h"
+#include "wifi_portal.h"
+
+#include <Arduino.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <esp_random.h>
+#include <string.h>
+
+// -----------------------------------------------------------------------------
+// Session: a browser must unlock the vault itself, even when the touchscreen has
+// it open. One token at a time, idle-expiring.
+// -----------------------------------------------------------------------------
+static const uint32_t SESSION_IDLE_MS = 10UL * 60UL * 1000UL;
+
+static WebServer s_srv(80);
+static char      s_token[17]    = {0};
+static uint32_t  s_token_ms     = 0;
+static bool      s_started      = false;
+
+static void session_start(void) {
+    uint32_t r[2] = { esp_random(), esp_random() };
+    snprintf(s_token, sizeof(s_token), "%08x%08x", (unsigned)r[0], (unsigned)r[1]);
+    s_token_ms = millis();
+}
+
+static void session_stop(void) {
+    memset(s_token, 0, sizeof(s_token));
+    s_token_ms = 0;
+}
+
+static bool session_ok(void) {
+    if (!s_token[0]) return false;
+    if (!vault_is_unlocked()) return false;
+    if (millis() - s_token_ms > SESSION_IDLE_MS) {
+        session_stop();
+        return false;
+    }
+
+    String cookie = s_srv.header("Cookie");
+    int at = cookie.indexOf("vs=");
+    if (at < 0) return false;
+
+    String got = cookie.substring(at + 3);
+    int semi = got.indexOf(';');
+    if (semi >= 0) got = got.substring(0, semi);
+    got.trim();
+
+    if (got != s_token) return false;
+
+    s_token_ms = millis();      // sliding expiry
+    vault_touch();              // browser activity counts as activity for auto-lock
+    return true;
+}
+
+// -----------------------------------------------------------------------------
+// HTML helpers
+// -----------------------------------------------------------------------------
+static String esc(const String& in) {
+    String out;
+    out.reserve(in.length() + 8);
+    for (size_t i = 0; i < in.length(); i++) {
+        char c = in[i];
+        switch (c) {
+            case '<': out += "&lt;";  break;
+            case '>': out += "&gt;";  break;
+            case '&': out += "&amp;"; break;
+            case '"': out += "&quot;"; break;
+            case '\'': out += "&#39;"; break;
+            default:  out += c;
+        }
+    }
+    return out;
+}
+
+static String head(const String& title) {
+    String h;
+    h += F("<!doctype html><html><head><meta charset='utf-8'>"
+           "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+           "<title>");
+    h += title;
+    h += F("</title><style>"
+           ":root{color-scheme:dark}"
+           "body{font-family:system-ui,-apple-system,sans-serif;margin:0;padding:14px;"
+           "background:#101014;color:#e8e8f0;font-size:16px}"
+           "h1{font-size:1.15rem;color:#00e5ff;margin:0 0 12px}"
+           "h2{font-size:.95rem;color:#8888aa;margin:18px 0 6px;font-weight:600}"
+           "a{color:#00e5ff;text-decoration:none}"
+           ".nav{display:flex;gap:10px;margin-bottom:14px;flex-wrap:wrap}"
+           ".nav a{padding:8px 12px;background:#1a1a22;border:1px solid #333344;border-radius:8px}"
+           ".card{background:#1a1a22;border:1px solid #333344;border-radius:10px;"
+           "padding:12px;margin:0 0 10px}"
+           ".row{display:flex;justify-content:space-between;gap:10px;align-items:baseline}"
+           ".name{font-weight:600}"
+           ".user{color:#8888aa;font-size:.9rem;word-break:break-all}"
+           ".actions{display:flex;gap:8px;margin-top:8px;flex-wrap:wrap}"
+           "input,textarea{width:100%;box-sizing:border-box;padding:11px;margin:5px 0;"
+           "border-radius:8px;border:1px solid #333344;background:#0c0c10;color:#e8e8f0;"
+           "font-size:16px;font-family:inherit}"
+           "textarea{min-height:64px}"
+           "button,.btn{display:inline-block;padding:12px 16px;border-radius:8px;border:0;"
+           "background:#00e5ff;color:#001014;font-size:16px;font-weight:600;cursor:pointer;"
+           "text-align:center}"
+           ".btn.small{padding:8px 12px;font-size:14px}"
+           ".btn.grey{background:#2a2a36;color:#e8e8f0}"
+           ".btn.red{background:#ff5555;color:#200000}"
+           ".msg{padding:10px;border-radius:8px;background:#2a2a36;margin:0 0 12px}"
+           ".msg.ok{border-left:4px solid #66dd88}"
+           ".msg.err{border-left:4px solid #ff5555}"
+           "label{color:#8888aa;font-size:.85rem}"
+           "</style></head><body>");
+    return h;
+}
+
+static String nav(bool session) {
+    String n = F("<div class='nav'><a href='/'>Vault</a><a href='/wifi'>WiFi</a>");
+    if (session) n += F("<a href='/lock'>Lock</a>");
+    n += F("</div>");
+    return n;
+}
+
+static void redirect(const char* to) {
+    s_srv.sendHeader("Location", to);
+    s_srv.send(302, "text/plain", "");
+}
+
+// -----------------------------------------------------------------------------
+// Vault pages
+// -----------------------------------------------------------------------------
+static void page_unlock(const char* error) {
+    bool exists = vault_exists();
+
+    String p = head(exists ? "Unlock vault" : "Create vault");
+    p += nav(false);
+    p += exists ? F("<h1>Unlock the vault</h1>") : F("<h1>Create the vault</h1>");
+
+    if (error && error[0]) p += "<div class='msg err'>" + esc(error) + "</div>";
+
+    if (!vault_storage_ok()) {
+        p += F("<div class='msg err'>No SD card detected. Insert a FAT32 card and reboot.</div>"
+               "</body></html>");
+        s_srv.send(200, "text/html", p);
+        return;
+    }
+
+    if (exists) {
+        p += F("<form method='POST' action='/unlock'>"
+               "<label>Master password</label>"
+               "<input name='pass' type='password' autofocus>"
+               "<p><button type='submit'>Unlock</button></p></form>"
+               "<p class='user'>This page is plain HTTP: on a shared network the password "
+               "crosses the air unencrypted. Prefer the access-point mode or the touchscreen "
+               "for the master password.</p>");
+    } else {
+        p += F("<form method='POST' action='/create'>"
+               "<label>Choose a master password (min 6 characters)</label>"
+               "<input name='pass' type='password' autofocus>"
+               "<label>Repeat it</label>"
+               "<input name='pass2' type='password'>"
+               "<p><button type='submit'>Create vault</button></p></form>"
+               "<p class='user'>The password is not stored anywhere. If it is lost the entries "
+               "cannot be recovered. It is used to derive the AES-256 key (PBKDF2, seeded with "
+               "a random salt), so the SD card file cannot be read without it.</p>");
+    }
+
+    p += F("</body></html>");
+    s_srv.send(200, "text/html", p);
+}
+
+static void page_list(void) {
+    String p = head("Vault");
+    p += nav(true);
+    p += F("<h1>Vault</h1>");
+
+    int n = vault_count();
+    if (n == 0) {
+        p += F("<div class='msg'>No entries yet.</div>");
+    }
+
+    for (int i = 0; i < n; i++) {
+        const vault_entry_t* e = vault_get(i);
+        if (!e) break;
+
+        p += "<div class='card'><div class='row'><div>"
+             "<div class='name'>" + esc(e->name) + "</div>"
+             "<div class='user'>" + esc(e->user[0] ? e->user : "-") + "</div>";
+        if (e->note[0]) p += "<div class='user'>" + esc(e->note) + "</div>";
+        p += "</div></div><div class='actions'>"
+             "<a class='btn small grey' href='/edit?id=" + String(i) + "'>Edit</a>"
+             "<form method='POST' action='/delete' style='margin:0'>"
+             "<input type='hidden' name='id' value='" + String(i) + "'>"
+             "<button class='btn small red' type='submit'>Delete</button></form>"
+             "</div></div>";
+    }
+
+    p += F("<p><a class='btn' href='/new'>+ New entry</a></p></body></html>");
+    s_srv.send(200, "text/html", p);
+}
+
+static void page_form(int idx) {
+    const vault_entry_t* e = (idx >= 0) ? vault_get(idx) : NULL;
+    bool editing = (e != NULL);
+
+    String p = head(editing ? "Edit entry" : "New entry");
+    p += nav(true);
+    p += editing ? F("<h1>Edit entry</h1>") : F("<h1>New entry</h1>");
+    p += "<form method='POST' action='/save'>";
+
+    if (editing) {
+        p += "<input type='hidden' name='id' value='" + String(idx) + "'>";
+    }
+
+    p += F("<label>Name</label><input name='name' value='");
+    p += editing ? esc(e->name) : "";
+    p += F("' autofocus>");
+
+    p += F("<label>Username</label><input name='user' value='");
+    p += editing ? esc(e->user) : "";
+    p += F("'>");
+
+    p += F("<label>Password</label>"
+           "<input name='pass' id='pw' type='password' value='");
+    p += editing ? esc(e->pass) : "";
+    p += F("'>"
+           "<label style='display:block;margin:2px 0 10px'>"
+           "<input type='checkbox' style='width:auto' onchange=\""
+           "document.getElementById('pw').type=this.checked?'text':'password'\"> show password"
+           "</label>");
+
+    p += F("<label>Notes</label><textarea name='note'>");
+    p += editing ? esc(e->note) : "";
+    p += F("</textarea>");
+
+    p += F("<p><button type='submit'>Save</button>"
+           "&nbsp;<a class='btn grey' href='/'>Cancel</a></p></form>");
+    p += F("</body></html>");
+    s_srv.send(200, "text/html", p);
+}
+
+static void handle_root(void) {
+    if (!session_ok()) { page_unlock(NULL); return; }
+    page_list();
+}
+
+static void handle_unlock(void) {
+    String pass = s_srv.arg("pass");
+    if (vault_unlock(pass.c_str())) {
+        session_start();
+        String cookie = "vs=" + String(s_token) + "; Path=/; HttpOnly; SameSite=Lax";
+        s_srv.sendHeader("Set-Cookie", cookie);
+        redirect("/");
+    } else {
+        page_unlock("Wrong master password");
+    }
+}
+
+static void handle_create(void) {
+    String pass  = s_srv.arg("pass");
+    String pass2 = s_srv.arg("pass2");
+
+    if (pass.length() < VAULT_MASTER_MIN) {
+        page_unlock("Master password must be at least 6 characters");
+        return;
+    }
+    if (pass != pass2) {
+        page_unlock("The two passwords do not match");
+        return;
+    }
+    if (!vault_create(pass.c_str())) {
+        page_unlock("Could not create the vault (SD card?)");
+        return;
+    }
+
+    session_start();
+    s_srv.sendHeader("Set-Cookie", "vs=" + String(s_token) + "; Path=/; HttpOnly; SameSite=Lax");
+    redirect("/");
+}
+
+static void handle_lock(void) {
+    vault_lock();
+    session_stop();
+    redirect("/");
+}
+
+static void handle_new(void) {
+    if (!session_ok()) { redirect("/"); return; }
+    page_form(-1);
+}
+
+static void handle_edit(void) {
+    if (!session_ok()) { redirect("/"); return; }
+    int idx = s_srv.arg("id").toInt();
+    if (!vault_get(idx)) { redirect("/"); return; }
+    page_form(idx);
+}
+
+static void handle_save(void) {
+    if (!session_ok()) { redirect("/"); return; }
+
+    String name = s_srv.arg("name");
+    String user = s_srv.arg("user");
+    String pass = s_srv.arg("pass");
+    String note = s_srv.arg("note");
+    name.trim();
+
+    if (!name.length()) { redirect("/"); return; }
+
+    bool has_id = s_srv.hasArg("id");
+    if (has_id) {
+        int idx = s_srv.arg("id").toInt();
+        vault_entry_t e;
+        memset(&e, 0, sizeof(e));
+        strncpy(e.name, name.c_str(), sizeof(e.name) - 1);
+        strncpy(e.user, user.c_str(), sizeof(e.user) - 1);
+        strncpy(e.pass, pass.c_str(), sizeof(e.pass) - 1);
+        strncpy(e.note, note.c_str(), sizeof(e.note) - 1);
+        vault_update(idx, &e);
+    } else {
+        vault_add(name.c_str(), user.c_str(), pass.c_str(), note.c_str());
+    }
+
+    redirect("/");
+}
+
+static void handle_delete(void) {
+    if (!session_ok()) { redirect("/"); return; }
+    int idx = s_srv.arg("id").toInt();
+    vault_remove(idx);
+    redirect("/");
+}
+
+// -----------------------------------------------------------------------------
+// WiFi page
+// -----------------------------------------------------------------------------
+static void page_wifi(const char* msg) {
+    String p = head("WiFi");
+    p += nav(vault_is_unlocked());
+    p += F("<h1>Network</h1>");
+
+    if (msg && msg[0]) p += "<div class='msg ok'>" + esc(msg) + "</div>";
+
+    if (wifi_state() == WIFI_STATE_STA) {
+        p += "<div class='card'><div class='name'>" + esc(wifi_ssid()) + "</div>"
+             "<div class='user'>IP " + esc(wifi_ip()) + " &middot; GW " + esc(wifi_gateway()) +
+             " &middot; ch " + String(wifi_channel()) + " &middot; " + String(wifi_rssi()) +
+             " dBm</div></div>";
+    } else {
+        p += "<div class='card'><div class='name'>Access point mode</div>"
+             "<div class='user'>SSID " + esc(wifi_ap_ssid()) + " &middot; password " +
+             esc(wifi_ap_pass()) + "</div></div>";
+    }
+
+    p += F("<h2>Join a network</h2>");
+    static char ssids[16][WIFI_SSID_LEN];
+    int count = wifi_scan(ssids, 16);
+
+    if (count <= 0) {
+        p += F("<div class='msg'>No networks found.</div>");
+    } else {
+        for (int i = 0; i < count; i++) {
+            p += "<form method='POST' action='/wifi/join' style='margin:0 0 8px'>"
+                 "<input type='hidden' name='ssid' value='" + esc(ssids[i]) + "'>"
+                 "<div class='card'><div class='row'><div class='name'>" + esc(ssids[i]) +
+                 "</div></div>"
+                 "<input name='pass' type='password' placeholder='WiFi password'>"
+                 "<button class='btn small' type='submit'>Connect</button></div></form>";
+        }
+    }
+
+    p += F("<h2>Set up the access point</h2>"
+           "<form method='POST' action='/wifi/ap'>"
+           "<label>AP name</label><input name='ssid' value='");
+    p += esc(wifi_ap_ssid());
+    p += F("'><label>AP password (8+ characters)</label><input name='pass' value='");
+    p += esc(wifi_ap_pass());
+    p += F("'><p><button type='submit'>Update access point</button></p></form>");
+
+    p += F("<h2>Forget the saved network</h2>"
+           "<form method='POST' action='/wifi/forget'>"
+           "<button class='btn red' type='submit'>Forget and restart the access point</button>"
+           "</form>");
+
+    p += F("</body></html>");
+    s_srv.send(200, "text/html", p);
+}
+
+static void handle_wifi(void) {
+    page_wifi(NULL);
+}
+
+static void handle_wifi_join(void) {
+    String ssid = s_srv.arg("ssid");
+    String pass = s_srv.arg("pass");
+    ssid.trim();
+
+    if (!ssid.length()) { page_wifi("No network name given"); return; }
+
+    // Answer before associating: the AP (and this request) is about to go away.
+    String p = head("Connecting");
+    p += nav(false);
+    p += "<h1>Connecting</h1><div class='msg ok'>Saved attempt for <b>" + esc(ssid) +
+         "</b>. The access point is stopping now; if the join works the device answers on its "
+         "new address, otherwise the access point comes back.</div></body></html>";
+    s_srv.send(200, "text/html", p);
+    s_srv.client().flush();
+    delay(400);
+
+    bool ok = wifi_join(ssid.c_str(), pass.c_str());
+    Serial.printf("[WEB] join '%s' -> %s\n", ssid.c_str(), ok ? "connected" : "failed");
+}
+
+static void handle_wifi_ap(void) {
+    String ssid = s_srv.arg("ssid");
+    String pass = s_srv.arg("pass");
+    ssid.trim();
+
+    if (!wifi_set_ap_credentials(ssid.c_str(), pass.c_str())) {
+        page_wifi("AP password must be 8+ characters, and the name cannot be empty");
+        return;
+    }
+    page_wifi("Access point updated - reconnect with the new credentials");
+}
+
+static void handle_wifi_forget(void) {
+    wifi_forget();
+    page_wifi("Saved network removed - the access point is back up");
+}
+
+// -----------------------------------------------------------------------------
+// Public
+// -----------------------------------------------------------------------------
+void web_ui_begin(void) {
+    if (s_started) return;
+
+    s_srv.on("/",        HTTP_GET,  handle_root);
+    s_srv.on("/unlock",  HTTP_POST, handle_unlock);
+    s_srv.on("/create",  HTTP_POST, handle_create);
+    s_srv.on("/lock",    HTTP_GET,  handle_lock);
+    s_srv.on("/new",     HTTP_GET,  handle_new);
+    s_srv.on("/edit",    HTTP_GET,  handle_edit);
+    s_srv.on("/save",    HTTP_POST, handle_save);
+    s_srv.on("/delete",  HTTP_POST, handle_delete);
+
+    s_srv.on("/wifi",        HTTP_GET,  handle_wifi);
+    s_srv.on("/wifi/join",   HTTP_POST, handle_wifi_join);
+    s_srv.on("/wifi/ap",     HTTP_POST, handle_wifi_ap);
+    s_srv.on("/wifi/forget", HTTP_POST, handle_wifi_forget);
+
+    s_srv.onNotFound([]() {
+        s_srv.sendHeader("Location", "/");
+        s_srv.send(302, "text/plain", "");
+    });
+
+    s_srv.begin();
+    s_started = true;
+    Serial.println("[WEB] management interface on port 80");
+}
+
+void web_ui_loop(void) {
+    if (s_started) s_srv.handleClient();
+}

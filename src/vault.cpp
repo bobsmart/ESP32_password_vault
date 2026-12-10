@@ -16,12 +16,26 @@
 // -----------------------------------------------------------------------------
 // Layout constants
 // -----------------------------------------------------------------------------
-static const char     VAULT_MAGIC[8]  = { 'C','Y','D','P','W','M','0','1' };
-#define OFF_ITER     8
-#define OFF_SALT     12
-#define OFF_IV       28
-#define OFF_HMAC     44
-#define OFF_DATA     76
+// v1: magic..hmac, ciphertext at 76   (no verifier)
+// v2: + verifier(16), ciphertext at 92; v1 files are still readable
+static const char     VAULT_MAGIC_V1[8] = { 'C','Y','D','P','W','M','0','1' };
+static const char     VAULT_MAGIC_V2[8] = { 'C','Y','D','P','W','M','0','2' };
+
+#define OFF_ITER      8
+#define OFF_SALT      12
+#define OFF_IV        28
+#define OFF_HMAC      44
+#define OFF_VERIFIER  76
+#define VERIFIER_LEN  16
+#define OFF_DATA_V1   76
+#define OFF_DATA_V2   92
+
+// Fixed plaintext, encrypted with the vault key and stored as the verifier: if it
+// decrypts back to this, the master password is right. Its IV is derived from the
+// MAC key (never reused with the data IV).
+static const uint8_t VERIFIER_PLAIN[VERIFIER_LEN] = {
+    'C','Y','D','V','A','U','L','T','-','O','K','-','1','2','3','4'
+};
 #define SALT_LEN     16
 #define IV_LEN       16
 #define HMAC_LEN     32
@@ -41,6 +55,7 @@ static uint8_t       s_enc_key[KEY_LEN];
 static uint8_t       s_mac_key[KEY_LEN];
 static vault_entry_t* s_entries    = nullptr;   // calloc'd: 16 KB would sit in .bss
 static int           s_count      = 0;
+static uint32_t      s_last_activity = 0;
 
 static vault_entry_t* entries(void) {
     if (!s_entries) {
@@ -107,6 +122,28 @@ static bool compute_hmac(const uint8_t* header, size_t header_len,
     mbedtls_md_hmac_update(&md, ct, ct_len);
     mbedtls_md_hmac_finish(&md, out);
     mbedtls_md_free(&md);
+    return true;
+}
+
+// 16-byte IV for the verifier block, derived so it differs from the data IV
+static bool verifier_iv(uint8_t out[IV_LEN]) {
+    mbedtls_md_context_t md;
+    mbedtls_md_init(&md);
+
+    const mbedtls_md_info_t* info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+    if (!info || mbedtls_md_setup(&md, info, 1) != 0) {
+        mbedtls_md_free(&md);
+        return false;
+    }
+    static const char tag[] = "CYDVAULT-VERIFIER-IV";
+    uint8_t digest[32];
+    mbedtls_md_hmac_starts(&md, s_mac_key, KEY_LEN);
+    mbedtls_md_hmac_update(&md, (const unsigned char*)tag, sizeof(tag) - 1);
+    mbedtls_md_hmac_finish(&md, digest);
+    mbedtls_md_free(&md);
+
+    memcpy(out, digest, IV_LEN);
+    wipe(digest, sizeof(digest));
     return true;
 }
 
@@ -252,6 +289,14 @@ const vault_entry_t* vault_get(int idx) {
     return e ? &e[idx] : NULL;
 }
 
+void vault_touch(void) {
+    s_last_activity = millis();
+}
+
+uint32_t vault_idle_ms(void) {
+    return millis() - s_last_activity;
+}
+
 void vault_lock(void) {
     wipe(s_enc_key, sizeof(s_enc_key));
     wipe(s_mac_key, sizeof(s_mac_key));
@@ -296,12 +341,31 @@ bool vault_save(void) {
         return false;
     }
 
-    // header (magic..iv) is authenticated together with the ciphertext
-    uint8_t header[OFF_HMAC];
-    memcpy(header, VAULT_MAGIC, 8);
+    // known-plaintext verifier: proves the master password without touching the data
+    uint8_t verifier[VERIFIER_LEN];
+    {
+        uint8_t block[VERIFIER_LEN];
+        memcpy(block, VERIFIER_PLAIN, VERIFIER_LEN);
+        uint8_t viv[IV_LEN];
+        if (!verifier_iv(viv)) {
+            free(ct);
+            return false;
+        }
+        if (!aes_cbc(true, viv, block, VERIFIER_LEN)) {
+            free(ct);
+            Serial.println("[VAULT] verifier encrypt failed");
+            return false;
+        }
+        memcpy(verifier, block, VERIFIER_LEN);
+    }
+
+    // header (magic..verifier) is authenticated together with the ciphertext
+    uint8_t header[OFF_DATA_V2];
+    memcpy(header, VAULT_MAGIC_V2, 8);
     wr_u32(header + OFF_ITER, s_iters);
     memcpy(header + OFF_SALT, s_salt, SALT_LEN);
     memcpy(header + OFF_IV, s_iv, IV_LEN);
+    memcpy(header + OFF_VERIFIER, verifier, VERIFIER_LEN);
 
     uint8_t mac[HMAC_LEN];
     if (!compute_hmac(header, sizeof(header), ct, padded, mac)) {
@@ -316,13 +380,16 @@ bool vault_save(void) {
         return false;
     }
 
-    bool ok = f.write(header, sizeof(header)) == sizeof(header);
+    // write in file order: magic..iv, hmac, verifier, ciphertext
+    bool ok = f.write(header, OFF_HMAC) == OFF_HMAC;
     ok = ok && f.write(mac, HMAC_LEN) == HMAC_LEN;
+    ok = ok && f.write(verifier, VERIFIER_LEN) == VERIFIER_LEN;
     ok = ok && f.write(ct, padded) == padded;
     f.close();
     free(ct);
 
-    Serial.printf("[VAULT] saved %d entries (%u bytes ciphertext)\n", s_count, (unsigned)padded);
+    Serial.printf("[VAULT] saved %d entries (%u bytes ciphertext, verifier written)\n",
+                  s_count, (unsigned)padded);
     return ok;
 }
 
@@ -358,7 +425,7 @@ bool vault_unlock(const char* master) {
     }
 
     size_t size = f.size();
-    if (size < OFF_DATA + BLOCK) {
+    if (size < OFF_DATA_V1 + BLOCK) {
         f.close();
         Serial.printf("[VAULT] file too short (%u)\n", (unsigned)size);
         return false;
@@ -377,17 +444,19 @@ bool vault_unlock(const char* master) {
     }
     f.close();
 
-    if (memcmp(buf, VAULT_MAGIC, 8) != 0) {
+    bool v2 = (memcmp(buf, VAULT_MAGIC_V2, 8) == 0);
+    if (!v2 && memcmp(buf, VAULT_MAGIC_V1, 8) != 0) {
         free(buf);
         Serial.println("[VAULT] bad magic");
         return false;
     }
+    const size_t off_data = v2 ? OFF_DATA_V2 : OFF_DATA_V1;
 
     s_iters = rd_u32(buf + OFF_ITER);
     memcpy(s_salt, buf + OFF_SALT, SALT_LEN);
     memcpy(s_iv,  buf + OFF_IV,   IV_LEN);
 
-    size_t ct_len = size - OFF_DATA;
+    size_t ct_len = size - off_data;
     if (ct_len % BLOCK != 0) {
         free(buf);
         Serial.println("[VAULT] ciphertext not block aligned");
@@ -399,10 +468,31 @@ bool vault_unlock(const char* master) {
         return false;
     }
 
+    // ---- known-plaintext check: decrypt the stored test block and compare ----
+    // (v1 files have no verifier and fall through to the HMAC check)
+    if (v2) {
+        uint8_t block[VERIFIER_LEN];
+        memcpy(block, buf + OFF_VERIFIER, VERIFIER_LEN);
+        uint8_t viv[IV_LEN];
+        if (!verifier_iv(viv) || !aes_cbc(false, viv, block, VERIFIER_LEN)) {
+            free(buf);
+            Serial.println("[VAULT] verifier decrypt failed");
+            return false;
+        }
+        if (memcmp(block, VERIFIER_PLAIN, VERIFIER_LEN) != 0) {
+            free(buf);
+            wipe(s_enc_key, sizeof(s_enc_key));
+            wipe(s_mac_key, sizeof(s_mac_key));
+            Serial.println("[VAULT] test block did not decrypt - wrong master password");
+            return false;
+        }
+        Serial.println("[VAULT] test block decrypted: master password correct");
+    }
+
     uint8_t mac[HMAC_LEN];
     uint8_t expect[HMAC_LEN];
     memcpy(expect, buf + OFF_HMAC, HMAC_LEN);
-    if (!compute_hmac(buf, OFF_HMAC, buf + OFF_DATA, ct_len, mac)) {
+    if (!compute_hmac(buf, v2 ? OFF_DATA_V2 : OFF_HMAC, buf + off_data, ct_len, mac)) {
         free(buf);
         return false;
     }
@@ -418,7 +508,7 @@ bool vault_unlock(const char* master) {
 
     uint8_t iv_work[IV_LEN];
     memcpy(iv_work, s_iv, IV_LEN);
-    if (!aes_cbc(false, iv_work, buf + OFF_DATA, ct_len)) {
+    if (!aes_cbc(false, iv_work, buf + off_data, ct_len)) {
         free(buf);
         Serial.println("[VAULT] decrypt failed");
         return false;
@@ -434,10 +524,11 @@ bool vault_unlock(const char* master) {
     size_t plen = ct_len - pad;
 
     s_unlocked = true;
-    deserialise(buf + OFF_DATA, plen);
+    deserialise(buf + off_data, plen);
     wipe(buf, size);
     free(buf);
 
+    s_last_activity = millis();
     Serial.printf("[VAULT] unlocked, %d entries\n", s_count);
     return true;
 }

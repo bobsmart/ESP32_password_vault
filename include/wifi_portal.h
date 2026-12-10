@@ -80,6 +80,9 @@ bool wifi_is_ap_only(void);
 // Rename / re-key the setup access point (password must be 8..63 chars).
 bool wifi_set_ap_credentials(const char* ssid, const char* pass);
 
+// True while the setup access point is up
+bool wifi_ap_running(void);
+
 #ifdef __cplusplus
 }
 #endif

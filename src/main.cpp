@@ -24,6 +24,7 @@
 #include "display_instance.h"
 #include "vault.h"
 #include "wifi_portal.h"
+#include "web_ui.h"
 
 // -----------------------------------------------------------------------------
 // Display / LVGL plumbing
@@ -66,6 +67,7 @@ static void touch_read_cb(lv_indev_drv_t* drv, lv_indev_data_t* data) {
         data->state   = LV_INDEV_STATE_PR;
         data->point.x = x;
         data->point.y = y;
+        vault_touch();
     } else {
         data->state = LV_INDEV_STATE_REL;
     }
@@ -427,6 +429,8 @@ static void unlock_back_cb(lv_event_t* e) {
     (void)e;
     if (s_ta_master) lv_textarea_set_text(s_ta_master, "");
     if (s_ta_confirm) lv_textarea_set_text(s_ta_confirm, "");
+    web_ui_begin();          // management UI on port 80, both AP and station mode
+
     refresh_status_texts();
     show_screen(s_scr_status);
 }
@@ -920,6 +924,8 @@ static void forget_cb(lv_event_t* e) {
 static void wifi_back_cb(lv_event_t* e) {
     (void)e;
     s_last_touch = millis();
+    web_ui_begin();          // management UI on port 80, both AP and station mode
+
     refresh_status_texts();
     show_screen(s_scr_status);
 }
@@ -1010,6 +1016,8 @@ void setup(void) {
     build_add();
     build_wifi();
 
+    web_ui_begin();          // management UI on port 80, both AP and station mode
+
     refresh_status_texts();
     show_screen(s_scr_status);
 
@@ -1027,6 +1035,7 @@ void setup(void) {
 void loop(void) {
     lv_timer_handler();
     wifi_loop();
+    web_ui_loop();
 
     // scan for networks (blocking, so it runs here with the result applied after)
     if (s_scan_request && !s_wifi_job_busy) {
@@ -1085,12 +1094,13 @@ void loop(void) {
         if (s_wifi_job_ok) show_screen(s_scr_status);
     }
 
-    // auto-lock: the vault closes itself when nobody touches the screen
+    // auto-lock: the vault closes itself when nobody touches the screen *or* uses
+    // the web interface (both call vault_touch())
     if (vault_is_unlocked()) {
         static uint32_t last_check = 0;
         if (millis() - last_check > 1000) {
             last_check = millis();
-            if (millis() - s_last_touch > VAULT_AUTOLOCK_MS) {
+            if (vault_idle_ms() > VAULT_AUTOLOCK_MS) {
                 Serial.println("[UI] auto-lock");
                 vault_lock();
                 refresh_list();
