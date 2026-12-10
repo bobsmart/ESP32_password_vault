@@ -79,6 +79,7 @@ static lv_obj_t* s_scr_unlock   = nullptr;
 static lv_obj_t* s_scr_list     = nullptr;
 static lv_obj_t* s_scr_detail   = nullptr;
 static lv_obj_t* s_scr_add      = nullptr;
+static lv_obj_t* s_scr_wifi     = nullptr;
 
 static lv_obj_t* s_lbl_status   = nullptr;   // one-line status at the bottom of the status screen
 static lv_obj_t* s_lbl_net_body = nullptr;   // AP / STA detail block
@@ -86,6 +87,29 @@ static lv_obj_t* s_list         = nullptr;
 static lv_obj_t* s_ta_master    = nullptr;
 static lv_obj_t* s_ta_confirm   = nullptr;
 static lv_obj_t* s_btn_primary  = nullptr;   // "Unlock" or "Create vault"
+
+// WiFi setup screen
+static lv_obj_t* s_lbl_ap_ssid   = nullptr;
+static lv_obj_t* s_lbl_ap_pass   = nullptr;
+static lv_obj_t* s_lbl_mode      = nullptr;
+static lv_obj_t* s_lbl_wifi_net  = nullptr;
+static lv_obj_t* s_lbl_wifi_msg  = nullptr;
+static char      s_wifi_edit_ssid[WIFI_SSID_LEN];
+static char      s_wifi_edit_pass[WIFI_PASS_LEN];
+static char      s_join_ssid[WIFI_SSID_LEN];
+static char      s_join_pass[WIFI_PASS_LEN];
+
+// scan / join jobs (network work never runs in the LVGL task)
+static volatile bool s_scan_request = false;
+static volatile bool s_scan_ready   = false;
+static char          s_scan_ssids[16][WIFI_SSID_LEN];
+static volatile int  s_scan_count   = 0;
+static lv_obj_t*     s_scan_modal   = nullptr;
+
+static volatile int  s_wifi_job      = 0;    // 0 idle, 1 join, 2 ap-only on, 3 ap-only off
+static volatile bool s_wifi_job_busy = false;
+static volatile bool s_wifi_job_done = false;
+static volatile bool s_wifi_job_ok   = false;
 
 static lv_obj_t* s_detail_idx   = nullptr;   // unused handle keep-slot
 static int       s_detail_i     = -1;
@@ -179,8 +203,8 @@ static lv_obj_t* mk_button(lv_obj_t* parent, const char* text, int x, int y, int
 }
 
 static void show_screen(lv_obj_t* target) {
-    lv_obj_t* all[5] = { s_scr_status, s_scr_unlock, s_scr_list, s_scr_detail, s_scr_add };
-    for (int i = 0; i < 5; i++) {
+    lv_obj_t* all[6] = { s_scr_status, s_scr_unlock, s_scr_list, s_scr_detail, s_scr_add, s_scr_wifi };
+    for (int i = 0; i < 6; i++) {
         if (!all[i]) continue;
         if (all[i] == target) lv_obj_clear_flag(all[i], LV_OBJ_FLAG_HIDDEN);
         else                  lv_obj_add_flag(all[i], LV_OBJ_FLAG_HIDDEN);
@@ -304,11 +328,13 @@ static void vault_button_cb(lv_event_t* e) {
     }
 }
 
+static void refresh_wifi_screen(void);
+
 static void wifi_setup_cb(lv_event_t* e) {
     (void)e;
-    Serial.println("[UI] raising setup AP");
-    wifi_start_setup();
-    refresh_status_texts();
+    s_last_touch = millis();
+    refresh_wifi_screen();
+    show_screen(s_scr_wifi);
 }
 
 // -----------------------------------------------------------------------------
@@ -695,6 +721,244 @@ static void build_add(void) {
               add_save_cb, 0x00E5FF);
 }
 
+
+// -----------------------------------------------------------------------------
+// WiFi setup screen
+// -----------------------------------------------------------------------------
+static char s_ap_edit_ssid[WIFI_SSID_LEN];
+static char s_ap_edit_pass[WIFI_PASS_LEN];
+
+static void refresh_wifi_screen(void) {
+    if (!s_scr_wifi) return;
+
+    if (s_lbl_ap_ssid) lv_label_set_text(s_lbl_ap_ssid, wifi_ap_ssid());
+    if (s_lbl_ap_pass) lv_label_set_text(s_lbl_ap_pass, wifi_ap_pass());
+
+    if (s_lbl_mode) {
+        if (wifi_is_ap_only()) {
+            lv_label_set_text(s_lbl_mode, "AP only");
+            lv_obj_set_style_text_color(s_lbl_mode, lv_color_hex(0xFFAA00), LV_PART_MAIN);
+        } else if (wifi_state() == WIFI_STATE_STA) {
+            lv_label_set_text(s_lbl_mode, "joined a network");
+            lv_obj_set_style_text_color(s_lbl_mode, lv_color_hex(0x66DD88), LV_PART_MAIN);
+        } else {
+            lv_label_set_text(s_lbl_mode, "access point");
+            lv_obj_set_style_text_color(s_lbl_mode, lv_color_hex(0x8888AA), LV_PART_MAIN);
+        }
+    }
+
+    if (s_lbl_wifi_net) {
+        char buf[96];
+        if (wifi_state() == WIFI_STATE_STA) {
+            snprintf(buf, sizeof(buf), "%s  -  %s", wifi_ssid(), wifi_ip());
+        } else if (wifi_is_configured()) {
+            snprintf(buf, sizeof(buf), "saved: %s (not connected)", wifi_ssid());
+        } else {
+            snprintf(buf, sizeof(buf), "no network saved");
+        }
+        lv_label_set_text(s_lbl_wifi_net, buf);
+    }
+}
+
+// ---- AP credential editing ----
+static void ap_cred_done(void) {
+    if (!wifi_set_ap_credentials(s_ap_edit_ssid, s_ap_edit_pass)) {
+        if (s_lbl_wifi_msg) lv_label_set_text(s_lbl_wifi_msg, "AP password needs 8+ characters");
+    } else {
+        if (s_lbl_wifi_msg) lv_label_set_text(s_lbl_wifi_msg, "access point updated");
+    }
+    refresh_wifi_screen();
+    refresh_status_texts();
+}
+
+static void ap_ssid_cb(lv_event_t* e) {
+    (void)e;
+    s_last_touch = millis();
+    strncpy(s_ap_edit_ssid, wifi_ap_ssid(), sizeof(s_ap_edit_ssid) - 1);
+    strncpy(s_ap_edit_pass, wifi_ap_pass(), sizeof(s_ap_edit_pass) - 1);
+    open_modal("Access point name", s_ap_edit_ssid, sizeof(s_ap_edit_ssid), false, ap_cred_done);
+}
+
+static void ap_pass_cb(lv_event_t* e) {
+    (void)e;
+    s_last_touch = millis();
+    strncpy(s_ap_edit_ssid, wifi_ap_ssid(), sizeof(s_ap_edit_ssid) - 1);
+    strncpy(s_ap_edit_pass, wifi_ap_pass(), sizeof(s_ap_edit_pass) - 1);
+    open_modal("Access point password (8+)", s_ap_edit_pass, sizeof(s_ap_edit_pass), false, ap_cred_done);
+}
+
+// ---- mode toggle ----
+static void mode_toggle_cb(lv_event_t* e) {
+    (void)e;
+    s_last_touch = millis();
+    if (s_wifi_job_busy) return;
+
+    s_wifi_job = wifi_is_ap_only() ? 3 : 2;   // loop() spawns the worker
+    s_wifi_job_done = false;
+    if (s_lbl_wifi_msg) lv_label_set_text(s_lbl_wifi_msg, "switching network mode...");
+}
+
+// ---- joining a network ----
+static void join_run(const char* ssid, const char* pass) {
+    Serial.printf("[UI] joining '%s'\n", ssid);
+    bool ok = wifi_join(ssid, pass);
+    s_wifi_job_ok = ok;
+    s_wifi_job_busy = false;
+    s_wifi_job_done = true;
+}
+
+static void join_password_done(void) {
+    // never associate from the LVGL task: hand it to the worker in loop()
+    if (s_wifi_job_busy) return;
+    s_wifi_job = 1;
+    s_wifi_job_done = false;
+}
+
+static void scan_pick_cb(lv_event_t* e) {
+    const char* ssid = (const char*)lv_event_get_user_data(e);
+    if (ssid) {
+        strncpy(s_join_ssid, ssid, sizeof(s_join_ssid) - 1);
+        s_join_ssid[sizeof(s_join_ssid) - 1] = '\0';
+    }
+    if (s_scan_modal) {
+        lv_obj_del_async(s_scan_modal);
+        s_scan_modal = nullptr;
+    }
+    s_join_pass[0] = '\0';
+    open_modal("WiFi password", s_join_pass, sizeof(s_join_pass), false, join_password_done);
+}
+
+static void scan_cancel_cb(lv_event_t* e) {
+    (void)e;
+    if (s_scan_modal) {
+        lv_obj_del_async(s_scan_modal);
+        s_scan_modal = nullptr;
+    }
+}
+
+static void build_scan_modal(void) {
+    if (s_scan_modal) {
+        lv_obj_del_async(s_scan_modal);
+        s_scan_modal = nullptr;
+    }
+
+    s_scan_modal = lv_obj_create(lv_scr_act());
+    lv_obj_set_size(s_scan_modal, SCR_W, SCR_H);
+    lv_obj_set_pos(s_scan_modal, 0, 0);
+    lv_obj_set_style_bg_color(s_scan_modal, lv_color_hex(0x101014), LV_PART_MAIN);
+    lv_obj_set_style_border_width(s_scan_modal, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(s_scan_modal, 4, LV_PART_MAIN);
+    lv_obj_clear_flag(s_scan_modal, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t* hd = lv_label_create(s_scan_modal);
+    lv_label_set_text_fmt(hd, "networks (%d)", s_scan_count);
+    lv_obj_set_style_text_color(hd, lv_color_hex(0x00E5FF), LV_PART_MAIN);
+    lv_obj_set_style_text_font(hd, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_align(hd, LV_ALIGN_TOP_LEFT, 4, 0);
+
+    lv_obj_t* list = lv_list_create(s_scan_modal);
+    lv_obj_set_size(list, SCR_W - 8, SCR_H - 26);
+    lv_obj_align(list, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_obj_set_style_bg_color(list, lv_color_hex(0x101014), LV_PART_MAIN);
+    lv_obj_set_style_border_width(list, 0, LV_PART_MAIN);
+
+    lv_obj_t* cancel = lv_list_add_btn(list, LV_SYMBOL_CLOSE, " cancel");
+    lv_obj_add_event_cb(cancel, scan_cancel_cb, LV_EVENT_CLICKED, NULL);
+
+    if (s_scan_count == 0) {
+        lv_obj_t* b = lv_list_add_btn(list, LV_SYMBOL_WARNING, " no networks found");
+        lv_obj_set_style_text_color(b, lv_color_hex(0xFFAA00), LV_PART_MAIN);
+        return;
+    }
+
+    for (int i = 0; i < s_scan_count; i++) {
+        lv_obj_t* b = lv_list_add_btn(list, LV_SYMBOL_WIFI, s_scan_ssids[i]);
+        lv_obj_set_style_text_font(b, &lv_font_montserrat_12, LV_PART_MAIN);
+        lv_obj_add_event_cb(b, scan_pick_cb, LV_EVENT_CLICKED, (void*)s_scan_ssids[i]);
+    }
+}
+
+static void join_network_cb(lv_event_t* e) {
+    (void)e;
+    s_last_touch = millis();
+    if (s_scan_request) return;
+
+    s_scan_request = true;
+    s_scan_ready = false;
+    if (s_lbl_wifi_msg) lv_label_set_text(s_lbl_wifi_msg, "scanning for networks...");
+}
+
+static void forget_cb(lv_event_t* e) {
+    (void)e;
+    s_last_touch = millis();
+    wifi_forget();
+    if (s_lbl_wifi_msg) lv_label_set_text(s_lbl_wifi_msg, "saved network forgotten");
+    refresh_wifi_screen();
+    refresh_status_texts();
+}
+
+static void wifi_back_cb(lv_event_t* e) {
+    (void)e;
+    s_last_touch = millis();
+    refresh_status_texts();
+    show_screen(s_scr_status);
+}
+
+static void build_wifi(void) {
+    s_scr_wifi = mk_screen();
+    mk_topbar(s_scr_wifi, "WiFi setup", wifi_back_cb);
+
+    struct { const char* cap; lv_event_cb_t cb; lv_obj_t** out; uint32_t colour; } rows[] = {
+        { "AP name",     ap_ssid_cb,     &s_lbl_ap_ssid,  0x00E5FF },
+        { "AP password", ap_pass_cb,     &s_lbl_ap_pass,  0x00E5FF },
+        { "Stay in AP mode", mode_toggle_cb, &s_lbl_mode, 0xFFAA00 },
+        { "Join a network",  join_network_cb, &s_lbl_wifi_net, 0x66DD88 },
+    };
+
+    int y = TOP_H + 4;
+    for (int i = 0; i < 4; i++) {
+        lv_obj_t* b = lv_btn_create(s_scr_wifi);
+        lv_obj_set_size(b, SCR_W - 16, 30);
+        lv_obj_set_pos(b, 8, y);
+        lv_obj_set_style_radius(b, 8, LV_PART_MAIN);
+        lv_obj_set_style_bg_color(b, lv_color_hex(0x1A1A22), LV_PART_MAIN);
+        lv_obj_set_style_border_color(b, lv_color_hex(0x333344), LV_PART_MAIN);
+        lv_obj_set_style_border_width(b, 1, LV_PART_MAIN);
+        lv_obj_add_event_cb(b, rows[i].cb, LV_EVENT_CLICKED, NULL);
+
+        lv_obj_t* cap = lv_label_create(b);
+        lv_label_set_text(cap, rows[i].cap);
+        lv_obj_set_style_text_color(cap, lv_color_hex(0x666677), LV_PART_MAIN);
+        lv_obj_set_style_text_font(cap, &lv_font_montserrat_12, LV_PART_MAIN);
+        lv_obj_align(cap, LV_ALIGN_LEFT_MID, 6, 0);
+
+        lv_obj_t* val = lv_label_create(b);
+        lv_label_set_text(val, "-");
+        lv_obj_set_style_text_color(val, lv_color_hex(rows[i].colour), LV_PART_MAIN);
+        lv_obj_set_style_text_font(val, &lv_font_montserrat_12, LV_PART_MAIN);
+        lv_obj_set_width(val, 190);
+        lv_label_set_long_mode(val, LV_LABEL_LONG_DOT);
+        lv_obj_align(val, LV_ALIGN_RIGHT_MID, -6, 0);
+        *rows[i].out = val;
+
+        y += 34;
+    }
+
+    mk_button(s_scr_wifi, LV_SYMBOL_TRASH "  Forget network", 8, y + 2, 150, 28,
+              forget_cb, 0xFF6666);
+
+    // the shared status line lives on the status screen; give this one its own
+    s_lbl_wifi_msg = lv_label_create(s_scr_wifi);
+    lv_label_set_text_fmt(s_lbl_wifi_msg, "AP: %s  -  %s", wifi_ap_ssid(), wifi_ap_url());
+    lv_obj_set_width(s_lbl_wifi_msg, SCR_W - 16);
+    lv_label_set_long_mode(s_lbl_wifi_msg, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_color(s_lbl_wifi_msg, lv_color_hex(0x666677), LV_PART_MAIN);
+    lv_obj_set_style_text_font(s_lbl_wifi_msg, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_align(s_lbl_wifi_msg, LV_ALIGN_BOTTOM_LEFT, 8, -4);
+
+    refresh_wifi_screen();
+}
+
 // -----------------------------------------------------------------------------
 // setup / loop
 // -----------------------------------------------------------------------------
@@ -748,6 +1012,7 @@ void setup(void) {
     build_list();
     build_detail();
     build_add();
+    build_wifi();
 
     refresh_status_texts();
     show_screen(s_scr_status);
@@ -766,6 +1031,55 @@ void setup(void) {
 void loop(void) {
     lv_timer_handler();
     wifi_loop();
+
+    // scan for networks (blocking, so it runs here with the result applied after)
+    if (s_scan_request) {
+        s_scan_request = false;
+        s_scan_count = wifi_scan(s_scan_ssids, 16);
+        s_scan_ready = true;
+    }
+
+    if (s_scan_ready) {
+        s_scan_ready = false;
+        if (s_scan_count > 0) build_scan_modal();
+        else if (s_lbl_wifi_msg) lv_label_set_text(s_lbl_wifi_msg, "no networks found");
+    }
+
+    // join / mode switching on core 0: association can take 20+ s
+    if (s_wifi_job != 0 && !s_wifi_job_busy) {
+        s_wifi_job_done = false;
+        if (s_lbl_wifi_msg) lv_label_set_text(s_lbl_wifi_msg, "connecting...");
+        s_scan_request = false;
+        s_scan_ready = false;
+
+        xTaskCreatePinnedToCore([](void*) {
+            if (s_wifi_job == 1)      join_run(s_join_ssid, s_join_pass);
+            else if (s_wifi_job == 2) {
+                s_wifi_job_ok = wifi_set_ap_only(true);
+                s_wifi_job_busy = false;
+                s_wifi_job_done = true;
+            } else if (s_wifi_job == 3) {
+                s_wifi_job_ok = wifi_set_ap_only(false);
+                s_wifi_job_busy = false;
+                s_wifi_job_done = true;
+            }
+            vTaskDelete(nullptr);
+        }, "wifijob", 8192, nullptr, 1, nullptr, 0);
+    }
+
+    if (s_wifi_job_done) {
+        s_wifi_job_done = false;
+        s_wifi_job = 0;
+        refresh_wifi_screen();
+        refresh_status_texts();
+
+        if (s_lbl_wifi_msg) {
+            lv_label_set_text_fmt(s_lbl_wifi_msg, "%s  (IP %s)",
+                                  s_wifi_job_ok ? "connected" : "not connected",
+                                  wifi_state() == WIFI_STATE_STA ? wifi_ip() : "-");
+        }
+        if (s_wifi_job_ok) show_screen(s_scr_status);
+    }
 
     // auto-lock: the vault closes itself when nobody touches the screen
     if (vault_is_unlocked()) {

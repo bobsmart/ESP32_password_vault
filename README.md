@@ -73,15 +73,31 @@ reaches the decoder.
    created immediately, empty.
 5. **+** adds an entry: name, username, password, note.
 
-Once configured, the status screen shows the joined SSID, IP, gateway, channel and RSSI. **WiFi
-setup** raises the setup AP again without discarding the stored credentials, so you can move the
-device between networks.
+Once configured, the status screen shows the joined SSID, IP, gateway, channel and RSSI, and it
+refreshes itself as the address changes.
+
+### WiFi setup screen
+
+**WiFi setup** on the status screen opens a menu with both paths, so the web portal is optional:
+
+| Row | What it does |
+| :--- | :--- |
+| AP name | rename the setup access point |
+| AP password | re-key it (8+ characters); the AP restarts immediately |
+| Stay in AP mode | toggle: stay an access point even though a network is saved / rejoin the saved network |
+| Join a network | scan, pick an SSID, type the password, connect |
+| Forget network | delete the saved credentials and raise the AP again |
+
+The mode preference is stored in NVS (`aponly`), so a device told to stay in AP mode keeps doing
+so after a reboot. Joining a network clears it. Both actions run on a worker task, and on success
+the app returns to the status screen, which now shows the new IP.
 
 ## Using it
 
 | Screen | What it does |
 | :--- | :--- |
 | Status | AP instructions, or SSID / IP / gateway / channel / RSSI |
+| WiFi setup | AP name/password, AP-only toggle, join a network, forget |
 | Unlock | master password; also creates the vault when none exists |
 | Entries | list; **+** add, **X** lock the vault |
 | Entry | name, username, masked password (**Reveal** toggles), note, **Delete** |
@@ -124,7 +140,7 @@ Flash: 56.2% (1,767,983 / 3,145,728)
 | `include/pin_config.h` | CYD pin map, rotation, touch axis correction |
 | `include/LGFX_CYD.h` | LovyanGFX panel + XPT2046 configuration |
 | `include/vault.h`, `src/vault.cpp` | SD storage, PBKDF2/AES/HMAC, encrypted file I/O |
-| `include/wifi_portal.h`, `src/wifi_portal.cpp` | NVS credentials, STA connect, AP setup portal |
+| `include/wifi_portal.h`, `src/wifi_portal.cpp` | NVS credentials, STA connect, AP setup portal, on-device scan/join, AP credential editing |
 | `src/main.cpp` | LVGL UI and task wiring |
 
 ## Notes and limits

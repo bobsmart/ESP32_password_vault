@@ -17,6 +17,7 @@ static char         s_ip[20]      = "0.0.0.0";
 static char         s_gw[20]      = "0.0.0.0";
 static char         s_status[48]  = "starting";
 static bool         s_configured  = false;
+static bool         s_ap_only     = false;
 static wifi_state_t s_state       = WIFI_STATE_AP;
 
 static WebServer    s_server(80);
@@ -61,6 +62,7 @@ static void credentials_load(void) {
     prefs.begin(NVS_NS, true);
     String ssid = prefs.getString("ssid", "");
     String pass = prefs.getString("pass", "");
+    s_ap_only = prefs.getBool("aponly", false);
     prefs.end();
 
     s_configured = (ssid.length() > 0);
@@ -278,6 +280,12 @@ void wifi_begin(void) {
     ap_credentials_load_or_create();
     credentials_load();
 
+    if (s_ap_only) {
+        Serial.println("[WIFI] AP-only mode is set, skipping the station connection");
+        portal_start();
+        return;
+    }
+
     if (s_configured) {
         if (sta_connect(24000)) return;
         Serial.println("[WIFI] could not join, falling back to the setup AP");
@@ -350,5 +358,129 @@ bool wifi_forget(void) {
 
     WiFi.disconnect(true, false);
     portal_start();
+    return true;
+}
+
+// -----------------------------------------------------------------------------
+// On-device setup
+// -----------------------------------------------------------------------------
+int wifi_scan(char out[][WIFI_SSID_LEN], int max) {
+    if (max <= 0) return 0;
+
+    Serial.println("[WIFI] scanning...");
+    int found = WiFi.scanNetworks(false, false);
+    if (found <= 0) {
+        WiFi.scanDelete();
+        return 0;
+    }
+
+    int n = 0;
+    for (int i = 0; i < found && n < max; i++) {
+        String ssid = WiFi.SSID(i);
+        if (!ssid.length()) continue;
+
+        bool dup = false;
+        for (int k = 0; k < n; k++) {
+            if (ssid.equals(out[k])) { dup = true; break; }
+        }
+        if (dup) continue;
+
+        strncpy(out[n], ssid.c_str(), WIFI_SSID_LEN - 1);
+        out[n][WIFI_SSID_LEN - 1] = '\0';
+        Serial.printf("[WIFI]   %2d: %-24s %d dBm\n", n + 1, out[n], WiFi.RSSI(i));
+        n++;
+    }
+    WiFi.scanDelete();
+    return n;
+}
+
+bool wifi_join(const char* ssid, const char* pass) {
+    if (!ssid || !ssid[0]) return false;
+
+    credentials_save(ssid, pass ? pass : "");
+
+    strncpy(s_ssid, ssid, sizeof(s_ssid) - 1);
+    s_ssid[sizeof(s_ssid) - 1] = '\0';
+    strncpy(s_pass, pass ? pass : "", sizeof(s_pass) - 1);
+    s_pass[sizeof(s_pass) - 1] = '\0';
+    s_configured = true;
+
+    s_ap_only = false;
+    Preferences prefs;
+    prefs.begin(NVS_NS, false);
+    prefs.putBool("aponly", false);
+    prefs.end();
+
+    portal_stop();               // the AP and the station role fight for the radio
+    delay(200);
+
+    if (sta_connect(24000)) {
+        Serial.printf("[WIFI] joined '%s', IP %s\n", s_ssid, s_ip);
+        return true;
+    }
+
+    Serial.println("[WIFI] join failed, raising the setup AP again");
+    portal_start();
+    return false;
+}
+
+bool wifi_set_ap_only(bool ap_only) {
+    s_ap_only = ap_only;
+
+    Preferences prefs;
+    prefs.begin(NVS_NS, false);
+    prefs.putBool("aponly", ap_only);
+    prefs.end();
+
+    if (ap_only) {
+        Serial.println("[WIFI] switching to AP-only mode");
+        WiFi.disconnect(false, false);
+        delay(150);
+        portal_start();
+    } else {
+        s_ap_only = false;
+        portal_stop();
+        delay(150);
+        if (!s_configured || !sta_connect(24000)) {
+            Serial.println("[WIFI] no station link, back to the setup AP");
+            portal_start();
+            return false;
+        }
+    }
+    return true;
+}
+
+bool wifi_is_ap_only(void) {
+    return s_ap_only;
+}
+
+bool wifi_set_ap_credentials(const char* ssid, const char* pass) {
+    if (!ssid || !ssid[0]) return false;
+    if (pass && pass[0] && strlen(pass) < 8) {
+        Serial.println("[WIFI] AP password must be at least 8 characters");
+        return false;
+    }
+    if (strlen(ssid) > 32) return false;
+
+    strncpy(s_ap_ssid, ssid, sizeof(s_ap_ssid) - 1);
+    s_ap_ssid[sizeof(s_ap_ssid) - 1] = '\0';
+    strncpy(s_ap_pass, pass ? pass : "", sizeof(s_ap_pass) - 1);
+    s_ap_pass[sizeof(s_ap_pass) - 1] = '\0';
+
+    Preferences prefs;
+    prefs.begin(NVS_NS, false);
+    prefs.putString("apssid", s_ap_ssid);
+    prefs.putString("appass", s_ap_pass);
+    prefs.end();
+
+    Serial.printf("[WIFI] AP credentials updated: '%s' / '%s'\n", s_ap_ssid, s_ap_pass);
+
+    // softAP() while an AP is already up keeps the old SSID until it is restarted
+    if (s_server_up) {
+        WiFi.softAPdisconnect(true);
+        delay(150);
+        s_server_up = false;
+        portal_start();
+    }
     return true;
 }

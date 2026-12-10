@@ -61,6 +61,25 @@ bool wifi_reconnect(void);
 // Enter setup AP without discarding the stored config (to change networks)
 bool wifi_start_setup(void);
 
+// ---------------------------------------------------------------------------
+//  On-device setup
+// ---------------------------------------------------------------------------
+
+// Scan for networks (blocking, ~2-3 s). SSIDs are de-duplicated. Returns count.
+int wifi_scan(char out[][WIFI_SSID_LEN], int max);
+
+// Save credentials and join that network. Clears "AP only" mode. Blocking
+// (up to ~24 s) - call it from a worker task, not the LVGL task.
+bool wifi_join(const char* ssid, const char* pass);
+
+// Stay an access point even when credentials are stored (and on later boots).
+// False puts the device back into station mode with the stored network.
+bool wifi_set_ap_only(bool ap_only);
+bool wifi_is_ap_only(void);
+
+// Rename / re-key the setup access point (password must be 8..63 chars).
+bool wifi_set_ap_credentials(const char* ssid, const char* pass);
+
 #ifdef __cplusplus
 }
 #endif
