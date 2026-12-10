@@ -252,6 +252,12 @@ Two fixed buttons sit in the footer, visible without scrolling:
 The row values are written back after each edit; **Save & Connect** is what actually applies and
 connects. The current IP or failure reason is shown on that row and on the home screen.
 
+Photos are **streamed and scaled by the decoder** — a 4000×3000, 2 MB phone photo is decoded at
+1/8 resolution straight from the socket and fitted to the panel, so nothing has to fit in RAM
+(this board has no PSRAM). LovyanGFX picks the decode divisor from the zoom factor
+(`scale <= 0.125` → 1/8), then affine-scales the remainder; aspect ratio is preserved and the
+photo is centred.
+
 The UI runs in **landscape 320×240** (rotation 3 from `include/pin_config.h`; use 1 for 90° CW).
 
 **Touch axis correction:** in rotation 3 LovyanGFX swaps the touch axes and then mirrors X, which
@@ -416,6 +422,7 @@ Rules that keep it there:
 * No TLS — plain `http://` only (a `https://` URL will fail)
 * **2.4 GHz WiFi only** — the ESP32 has no 5 GHz radio, so a 5 GHz-only SSID will not appear in
   the scan list and cannot connect
-* Slideshow downloads each photo on demand (in the worker task), so a slow link pauses between
-  images — the current photo stays on screen meanwhile
+* Slideshow fetches each photo on demand and decodes it inline (a 2 MB phone JPEG takes roughly
+  1-2 s to come up); the previous photo stays on screen meanwhile
+* PNG/BMP are still buffered (max 200 KB) — export large ones as JPEG for the slideshow
 * `arduino-audio-tools`' analog output was rejected: it enables both DAC channels

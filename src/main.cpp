@@ -10,6 +10,7 @@
 #include "display_instance.h"
 #include "net_config.h"
 #include "remote_dir.h"
+#include "http_stream.h"
 #include "audio_player.h"
 
 // =============================================================================
@@ -243,6 +244,7 @@ static uint8_t*        s_img_buf = nullptr;
 static volatile size_t s_img_len = 0;
 
 static bool            s_images_autostart = false;
+static volatile bool   s_slide_need_draw = false;
 static volatile bool   s_slide_pending = false;
 
 static void browse_render(void);
@@ -306,14 +308,6 @@ static void net_job_task(void* arg) {
                           : 0;
         s_entry_count = n;
         s_job_ok = true;                 // "0 entries" is a valid result
-    } else if (s_job_kind == JOB_IMAGE) {
-        uint8_t* b = nullptr;
-        size_t   l = 0;
-        if (http_download(s_job_url, &b, &l)) {
-            s_img_buf = b;
-            s_img_len = l;
-            s_job_ok  = true;
-        }
     }
 
     s_job_busy = false;
@@ -351,35 +345,66 @@ static int slideshow_collect(int* idxs, int cap) {
     return n;
 }
 
-static void slideshow_image_ready(void) {
-    if (!s_job_ok || !s_img_buf || s_img_len == 0) {
-        Serial.println("[SLIDE] image load failed");
-        return;
+// JPEG: streamed and scaled by the decoder - a 4000x3000 phone photo never has to
+// fit in RAM on this board. PNG/BMP stay buffered (small files, no streaming path).
+static bool draw_remote_jpeg(const char* url) {
+    static HttpStream stream;
+
+    if (!stream.begin(url, s_cfg.http_user, s_cfg.http_pass)) return false;
+
+    uint32_t w = 0, h = 0;
+    bool have_dims = jpeg_read_size(stream, &w, &h);
+    stream.rewind();                 // replay the sniffed prologue
+
+    if (!have_dims) {
+        Serial.printf("[IMG] no JPEG dimensions in %s\n", url);
+        stream.end();
+        return false;
     }
 
-    const char* dot = strrchr(s_img_url, '.');
-    bool ok = false;
+    float sx = (float)SCR_W / (float)w;
+    float sy = (float)SCR_H / (float)h;
+    float scale = (sx < sy) ? sx : sy;
+    if (scale > 1.0f) scale = 1.0f;   // never upscale a small photo
 
-    if (dot) {
-        if (strcasecmp(dot, ".jpg") == 0 || strcasecmp(dot, ".jpeg") == 0) {
-            ok = tft.drawJpg(s_img_buf, (uint32_t)s_img_len, 0, 0, SCR_W, SCR_H, 0, 0,
-                             lgfx::jpeg_div::jpeg_div_t::JPEG_DIV_NONE);
-        } else if (strcasecmp(dot, ".png") == 0) {
-            ok = tft.drawPng(s_img_buf, (uint32_t)s_img_len, 0, 0, SCR_W, SCR_H, 0, 0,
-                             lgfx::jpeg_div::jpeg_div_t::JPEG_DIV_NONE);
+    Serial.printf("[IMG] %ux%u scale %.3f (%s): %s\n", (unsigned)w, (unsigned)h,
+                  scale, stream.isChunked() ? "chunked" : "fixed", url);
+
+    bool ok = tft.drawJpg(&stream, 0, 0, SCR_W, SCR_H, 0, 0, scale, scale,
+                          lgfx::datum_t::middle_center);
+    stream.end();
+    return ok;
+}
+
+static void slideshow_draw_current(void) {
+    int idxs[RD_MAX_ENTRIES];
+    int n = slideshow_collect(idxs, RD_MAX_ENTRIES);
+    if (n == 0) return;
+    if (s_slide_idx >= n) s_slide_idx = 0;
+
+    int ei = idxs[s_slide_idx];
+    const char* url = s_entries[ei].url;
+    const char* dot = strrchr(url, '.');
+
+    bool ok = false;
+    if (dot && (strcasecmp(dot, ".jpg") == 0 || strcasecmp(dot, ".jpeg") == 0)) {
+        ok = draw_remote_jpeg(url);
+    } else {
+        uint8_t* buf = nullptr;
+        size_t   len = 0;
+        if (http_download(url, &buf, &len)) {
+            const char* d2 = strrchr(url, '.');
+            if (d2 && strcasecmp(d2, ".png") == 0) {
+                ok = tft.drawPng(buf, (uint32_t)len, 0, 0, SCR_W, SCR_H, 0, 0,
+                                 lgfx::jpeg_div::jpeg_div_t::JPEG_DIV_NONE);
+            }
+            free(buf);
         }
     }
 
-    free(s_img_buf);
-    s_img_buf = nullptr;
-    s_img_len = 0;
-
-    if (!ok) Serial.println("[SLIDE] decode failed");
-
-    if (s_slide_pending && s_slide_active) {
-        s_slide_pending = false;
-        slideshow_show_current();
-    }
+    Serial.printf("[SLIDE] %d/%d %s %s\n", s_slide_idx + 1, n,
+                  s_entries[ei].name, ok ? "ok" : "FAILED");
+    s_slide_last = millis();
 }
 
 static void slideshow_show_current(void) {
@@ -396,8 +421,7 @@ static void slideshow_show_current(void) {
     s_img_url[sizeof(s_img_url) - 1] = '\0';
 
     s_slide_pending = false;
-    net_start(JOB_IMAGE, s_img_url);
-    s_slide_last = millis();
+    s_slide_need_draw = true;      // drawn from loop(), on the display task
 }
 
 static void slideshow_step(int delta) {
@@ -1426,9 +1450,14 @@ void loop() {
     // a worker task finished: apply its result here, in the UI task
     if (s_job_done) {
         s_job_done = false;
-        if (s_job_kind == JOB_LIST)       browse_on_loaded();
-        else if (s_job_kind == JOB_IMAGE) slideshow_image_ready();
+        if (s_job_kind == JOB_LIST) browse_on_loaded();
         s_job_kind = JOB_NONE;
+    }
+
+    // slideshow: decode + blit here, on the display task
+    if (s_slide_need_draw && s_slide_active) {
+        s_slide_need_draw = false;
+        slideshow_draw_current();
     }
 
     // auto-advance, but never while a download is in flight
