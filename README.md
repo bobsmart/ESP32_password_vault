@@ -329,6 +329,20 @@ appeared broken while the network was fine. Handled in two places:
 
 Directory listings were unaffected because `rd_list()` already used `getString()`.
 
+## Host tests for the parser
+
+The HTML listing parser is a pure function (`src/rd_parse.cpp`, no Arduino headers), so it can be
+built and fuzzed on a workstation with sanitizers instead of on the device:
+
+```bash
+g++ -std=gnu++17 -fsanitize=address,undefined -I include \
+    src/rd_parse.cpp test/host/rd_parse_test.cpp -o /tmp/rd_test && /tmp/rd_test
+```
+
+It covers python `http.server`, nginx autoindex (date/size columns), single-quoted and
+uppercase and unquoted hrefs, odd spacing, 14 malformed/truncated payloads, name/URL truncation,
+the entry cap, and a body with no terminating NUL. All pass under ASan+UBSan.
+
 ## Directory listing parsing
 
 `rd_list()` scans for `<a>` tags and reads the `href` attribute case-insensitively, accepting

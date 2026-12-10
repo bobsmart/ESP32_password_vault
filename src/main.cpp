@@ -335,7 +335,7 @@ static void net_start(int kind, const char* url) {
     s_job_done = false;
     s_job_busy = true;
 
-    if (xTaskCreatePinnedToCore(net_job_task, "netjob", 12288, nullptr, 1, nullptr, 0) != pdPASS) {
+    if (xTaskCreatePinnedToCore(net_job_task, "netjob", 16384, nullptr, 1, nullptr, 0) != pdPASS) {
         Serial.println("[JOB] task create failed");
         s_job_busy = false;
         s_job_done = true;

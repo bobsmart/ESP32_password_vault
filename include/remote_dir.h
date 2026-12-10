@@ -29,6 +29,11 @@ typedef struct {
 int rd_list(const char* url, const char* user, const char* pass,
             rd_entry_t* out, int max_entries);
 
+// Parse an HTML listing body (pure function, no Arduino dependencies).
+// base is the directory URL the body came from; entries are written into out[].
+int rd_parse_html(const char* html, size_t html_len, const char* base,
+                  rd_entry_t* out, int max_entries);
+
 // Join a base directory URL with a child href into an absolute URL
 void rd_join(const char* base, const char* href, char* out, size_t out_len);
 
