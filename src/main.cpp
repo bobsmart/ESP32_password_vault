@@ -629,8 +629,7 @@ static lv_obj_t* s_settings_list = nullptr;
 static lv_obj_t* s_scan_modal = nullptr;
 
 typedef enum {
-    ROW_SSID = 0, ROW_PASS, ROW_SCAN, ROW_SERVER, ROW_HUSER, ROW_HPASS, ROW_SLIDE,
-    ROW_TONE, ROW_SAVE
+    ROW_SSID = 0, ROW_PASS, ROW_SCAN, ROW_SERVER, ROW_HUSER, ROW_HPASS, ROW_SLIDE
 } settings_row_t;
 
 static void settings_rebuild(void);
@@ -802,8 +801,6 @@ static void settings_row_cb(lv_event_t* e) {
             settings_rebuild();
             break;
         }
-        case ROW_TONE:   ap_test_tone(1500); break;
-        case ROW_SAVE:   apply_and_connect(); break;
         default: break;
     }
 }
@@ -821,8 +818,6 @@ static void settings_rebuild(void) {
         { ROW_HUSER,  LV_SYMBOL_EDIT      },
         { ROW_HPASS,  LV_SYMBOL_KEYBOARD  },
         { ROW_SLIDE,  LV_SYMBOL_IMAGE     },
-        { ROW_TONE,   LV_SYMBOL_VOLUME_MAX  },
-        { ROW_SAVE,   LV_SYMBOL_SAVE      },
     };
     const int row_count = sizeof(rows) / sizeof(rows[0]);
 
@@ -843,8 +838,6 @@ static void settings_rebuild(void) {
                 value = buf;
                 break;
             }
-            case ROW_TONE:   label = "Test tone";     value = "1 kHz"; break;
-            case ROW_SAVE:   label = "Save & Connect"; value = ""; break;
             default: break;
         }
 
@@ -854,12 +847,19 @@ static void settings_rebuild(void) {
 
         lv_obj_t* b = lv_list_add_btn(s_settings_list, rows[i].sym, line);
         lv_obj_set_style_text_font(b, &lv_font_montserrat_12, LV_PART_MAIN);
-        lv_obj_set_style_text_color(b,
-                                    rows[i].id == ROW_SAVE ? lv_color_hex(0x00E5FF)
-                                                           : lv_color_hex(0xE8E8F0),
-                                    LV_PART_MAIN);
+        lv_obj_set_style_text_color(b, lv_color_hex(0xE8E8F0), LV_PART_MAIN);
         lv_obj_add_event_cb(b, settings_row_cb, LV_EVENT_CLICKED, (void*)(intptr_t)rows[i].id);
     }
+}
+
+static void tone_btn_cb(lv_event_t* e) {
+    (void)e;
+    ap_test_tone(1500);
+}
+
+static void save_btn_cb(lv_event_t* e) {
+    (void)e;
+    apply_and_connect();
 }
 
 static void build_settings(void) {
@@ -873,11 +873,36 @@ static void build_settings(void) {
     strncpy(s_edit_hp,   s_cfg.http_pass, NET_PASS_LEN - 1);
 
     s_settings_list = lv_list_create(s_settings);
-    lv_obj_set_size(s_settings_list, SCR_W, SCR_H - TOP_H);
+    lv_obj_set_size(s_settings_list, SCR_W, SCR_H - TOP_H - 34);
     lv_obj_align(s_settings_list, LV_ALIGN_TOP_MID, 0, TOP_H);
     lv_obj_set_style_bg_color(s_settings_list, lv_color_hex(0x101014), LV_PART_MAIN);
     lv_obj_set_style_border_width(s_settings_list, 0, LV_PART_MAIN);
     lv_obj_set_style_pad_all(s_settings_list, 2, LV_PART_MAIN);
+
+    // footer buttons: no scrolling needed to reach the two actions that matter
+    lv_obj_t* tone = lv_btn_create(s_settings);
+    lv_obj_set_size(tone, (SCR_W - 12) / 2, 30);
+    lv_obj_align(tone, LV_ALIGN_BOTTOM_LEFT, 4, -2);
+    lv_obj_set_style_bg_color(tone, lv_color_hex(0x1A1A22), LV_PART_MAIN);
+    lv_obj_set_style_border_color(tone, lv_color_hex(0x00E5FF), LV_PART_MAIN);
+    lv_obj_set_style_border_width(tone, 1, LV_PART_MAIN);
+    lv_obj_add_event_cb(tone, tone_btn_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t* tl = lv_label_create(tone);
+    lv_label_set_text(tl, LV_SYMBOL_VOLUME_MAX " Test tone");
+    lv_obj_set_style_text_font(tl, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_center(tl);
+
+    lv_obj_t* save = lv_btn_create(s_settings);
+    lv_obj_set_size(save, (SCR_W - 12) / 2, 30);
+    lv_obj_align(save, LV_ALIGN_BOTTOM_RIGHT, -4, -2);
+    lv_obj_set_style_bg_color(save, lv_color_hex(0x00323C), LV_PART_MAIN);
+    lv_obj_set_style_border_color(save, lv_color_hex(0x00E5FF), LV_PART_MAIN);
+    lv_obj_set_style_border_width(save, 1, LV_PART_MAIN);
+    lv_obj_add_event_cb(save, save_btn_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t* sl2 = lv_label_create(save);
+    lv_label_set_text(sl2, LV_SYMBOL_SAVE " Save & Connect");
+    lv_obj_set_style_text_font(sl2, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_center(sl2);
 
     settings_rebuild();
 }

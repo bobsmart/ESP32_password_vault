@@ -87,8 +87,9 @@ If a root is missing or empty the firmware falls back to the server root, so oth
 
 ## Troubleshooting audio
 
-**Settings → Test tone** writes a 1 kHz sine straight to the DAC, bypassing HTTP and the MP3
-decoder. It isolates the hardware path from the streaming path:
+**Settings → `🔊 Test tone`** (fixed button at the bottom left, no scrolling needed) writes a
+1.5 s, 1 kHz sine straight to the DAC, bypassing HTTP and the MP3 decoder. It isolates the
+hardware path from the streaming path:
 
 | Test tone | Meaning |
 | :--- | :--- |
@@ -133,7 +134,13 @@ Slideshow touch controls:
 | Server | base URL of the media server |
 | HTTP user / HTTP pass | `.htpasswd` credentials |
 | Slide | tap to cycle 3→5→8→15→30→60 s |
-| Save & Connect | writes NVS and connects (20 s timeout) |
+
+Two fixed buttons sit in the footer, visible without scrolling:
+
+| Button | Action |
+| :--- | :--- |
+| `🔊 Test tone` | 1.5 s 1 kHz sine straight to the DAC |
+| `💾 Save & Connect` | writes NVS and connects (20 s timeout) |
 
 The row values are written back after each edit; **Save & Connect** is what actually applies and
 connects. The current IP or failure reason is shown on that row and on the home screen.
