@@ -759,6 +759,18 @@ static void open_scan_modal(void) {
 }
 
 // ---- rows ---------------------------------------------------------------
+static volatile bool s_conn_busy = false;
+static volatile bool s_conn_done = false;
+
+static void connect_task(void* arg) {
+    (void)arg;
+    bool ok = net_connect(&s_cfg, 24000);
+    Serial.printf("[SET] connect %s (%s)\n", ok ? "OK" : "FAILED", net_status_text());
+    s_conn_busy = false;
+    s_conn_done = true;
+    vTaskDelete(nullptr);
+}
+
 static void apply_and_connect(void) {
     strncpy(s_cfg.ssid, s_edit_ssid, NET_SSID_LEN - 1);
     s_cfg.ssid[NET_SSID_LEN - 1] = '\0';
@@ -774,9 +786,21 @@ static void apply_and_connect(void) {
     net_config_save(&s_cfg);
     ap_set_auth(s_cfg.http_user, s_cfg.http_pass);
 
-    bool ok = net_connect(&s_cfg, 20000);
-    Serial.printf("[SET] connect %s (%s)\n", ok ? "OK" : "FAILED", net_status_text());
-    settings_rebuild();
+    if (s_conn_busy) {
+        Serial.println("[SET] connect already running");
+        return;
+    }
+
+    // connect on core 0: 20+ s of association attempts must not freeze LVGL
+    s_conn_busy = true;
+    s_conn_done = false;
+    if (xTaskCreatePinnedToCore(connect_task, "wifi", 4096, nullptr, 1, nullptr, 0) != pdPASS) {
+        s_conn_busy = false;
+        net_connect(&s_cfg, 20000);
+        settings_rebuild();
+    } else {
+        settings_rebuild();      // shows "connecting..." via net_status_text()
+    }
 }
 
 static void settings_row_cb(lv_event_t* e) {
@@ -1142,6 +1166,15 @@ void setup() {
 
 void loop() {
     lv_timer_handler();
+
+    // the WiFi connect task finished
+    if (s_conn_done) {
+        s_conn_done = false;
+        if (s_lbl_net) {
+            lv_label_set_text(s_lbl_net, net_is_connected() ? net_ip_string() : net_status_text());
+        }
+        settings_rebuild();
+    }
 
     // a worker task finished: apply its result here, in the UI task
     if (s_job_done) {

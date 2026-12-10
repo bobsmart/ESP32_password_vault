@@ -82,6 +82,55 @@ bool net_config_save(const net_config_t* cfg) {
 // -----------------------------------------------------------------------------
 // WiFi
 // -----------------------------------------------------------------------------
+static const char* wl_status_name(wl_status_t st) {
+    switch (st) {
+        case WL_IDLE_STATUS:     return "idle";
+        case WL_NO_SSID_AVAIL:   return "SSID not found";
+        case WL_SCAN_COMPLETED:  return "scan done";
+        case WL_CONNECTED:       return "connected";
+        case WL_CONNECT_FAILED:  return "connect failed (usually wrong password)";
+        case WL_CONNECTION_LOST: return "connection lost";
+        case WL_DISCONNECTED:    return "disconnected (auth/assoc refused)";
+        default:                 return "unknown";
+    }
+}
+
+// On failure, report what the radio can actually see: wrong password, hidden
+// SSID, 5 GHz-only AP and WPA3-only security all fail in different ways.
+static void net_diagnose_scan(const char* want_ssid) {
+    Serial.println("[NET] scanning to diagnose...");
+    int n = WiFi.scanNetworks(false, false);
+    if (n <= 0) {
+        Serial.printf("[NET]   scan returned %d networks (radio ok?)\n", n);
+        WiFi.scanDelete();
+        return;
+    }
+
+    bool found = false;
+    for (int i = 0; i < n; i++) {
+        String ssid = WiFi.SSID(i);
+        if (ssid != want_ssid) continue;
+
+        found = true;
+        int auth = (int)WiFi.encryptionType(i);
+        Serial.printf("[NET]   '%s' visible: RSSI %d dBm, ch %d, auth mode %d\n",
+                      want_ssid, WiFi.RSSI(i), WiFi.channel(i), auth);
+        if (auth == WIFI_AUTH_WPA3_PSK) {
+            Serial.println("[NET]   WPA3-only AP: the ESP32 needs WPA2 or WPA2/WPA3 mixed mode");
+        } else if (auth == WIFI_AUTH_WPA2_ENTERPRISE || auth == WIFI_AUTH_WPA_ENTERPRISE) {
+            Serial.println("[NET]   enterprise (802.1X) AP: not supported by this firmware");
+        } else if (auth == WIFI_AUTH_OPEN && want_ssid[0]) {
+            Serial.println("[NET]   open network: the password field must be empty");
+        }
+    }
+    if (!found) {
+        Serial.printf("[NET]   '%s' NOT among %d visible networks%s\n",
+                      want_ssid, n,
+                      (WiFi.channel(0) > 14) ? " - 5 GHz only?" : "");
+    }
+    WiFi.scanDelete();
+}
+
 bool net_connect(const net_config_t* cfg, uint32_t timeout_ms) {
     if (!cfg || cfg->ssid[0] == '\0') {
         strncpy(s_status, "no SSID set", sizeof(s_status) - 1);
@@ -90,44 +139,58 @@ bool net_connect(const net_config_t* cfg, uint32_t timeout_ms) {
         return false;
     }
 
-    Serial.printf("[NET] connecting to '%s' (pass %s)\n",
-                  cfg->ssid, cfg->pass[0] ? "set" : "empty");
+    Serial.printf("[NET] target '%s', password %u chars\n",
+                  cfg->ssid, (unsigned)strlen(cfg->pass));
 
-    // Always start from a clean radio state: a previous failed attempt or a
-    // half-open connection is the usual reason a second begin() never connects.
     WiFi.persistent(false);
-    WiFi.disconnect(true, true);
-    delay(120);
-    WiFi.mode(WIFI_STA);
-    WiFi.setSleep(false);
-    WiFi.setAutoReconnect(false);
 
-    WiFi.begin(cfg->ssid, cfg->pass);
-    strncpy(s_status, "connecting...", sizeof(s_status) - 1);
+    const int attempts = 3;
+    uint32_t per_attempt = timeout_ms / attempts;
 
-    uint32_t start = millis();
-    while (WiFi.status() != WL_CONNECTED) {
-        if (millis() - start > timeout_ms) {
-            wl_status_t st = WiFi.status();
-            snprintf(s_status, sizeof(s_status), "failed (%d)", (int)st);
-            Serial.printf("[NET] timeout, WiFi.status()=%d\n", (int)st);
-            if (st == WL_NO_SSID_AVAIL)      Serial.println("[NET]   -> SSID not found (check name/case)");
-            else if (st == WL_CONNECT_FAILED) Serial.println("[NET]   -> wrong password");
-            else if (st == WL_CONNECTED)      Serial.println("[NET]   -> connected");
-            s_connected = false;
-            return false;
-        }
+    for (int attempt = 1; attempt <= attempts; attempt++) {
+        // A hard radio reset before each attempt: re-calling begin() on a driver
+        // that is half-associated is the classic reason it never connects.
+        WiFi.mode(WIFI_OFF);
+        delay(250);
+        WiFi.mode(WIFI_STA);
         delay(150);
+        WiFi.setSleep(false);
+        WiFi.setAutoReconnect(false);
+
+        Serial.printf("[NET] attempt %d/%d\n", attempt, attempts);
+        WiFi.begin(cfg->ssid, cfg->pass);
+
+        uint32_t start = millis();
+        while (millis() - start < per_attempt) {
+            if (WiFi.status() == WL_CONNECTED) break;
+            delay(150);
+        }
+
+        if (WiFi.status() == WL_CONNECTED) {
+            strncpy(s_ip, WiFi.localIP().toString().c_str(), sizeof(s_ip) - 1);
+            s_ip[sizeof(s_ip) - 1] = '\0';
+            snprintf(s_status, sizeof(s_status), "%s", s_ip);
+            s_connected = true;
+            Serial.printf("[NET] connected on attempt %d, IP %s, RSSI %d dBm, ch %d\n",
+                          attempt, s_ip, WiFi.RSSI(), WiFi.channel());
+            return true;
+        }
+
+        wl_status_t st = WiFi.status();
+        Serial.printf("[NET] attempt %d failed: status %d = %s\n",
+                      attempt, (int)st, wl_status_name(st));
+        delay(300);
     }
 
-    strncpy(s_ip, WiFi.localIP().toString().c_str(), sizeof(s_ip) - 1);
-    s_ip[sizeof(s_ip) - 1] = '\0';
-    snprintf(s_status, sizeof(s_status), "%s", s_ip);
+    net_diagnose_scan(cfg->ssid);
 
-    s_connected = true;
-    Serial.printf("[NET] connected, IP %s  RSSI %d dBm  ch %d\n",
-                  s_ip, WiFi.RSSI(), WiFi.channel());
-    return true;
+    wl_status_t st = WiFi.status();
+    if (st == WL_NO_SSID_AVAIL)   snprintf(s_status, sizeof(s_status), "SSID not found");
+    else if (st == WL_CONNECT_FAILED) snprintf(s_status, sizeof(s_status), "wrong password?");
+    else                          snprintf(s_status, sizeof(s_status), "WiFi failed (%d)", (int)st);
+
+    s_connected = false;
+    return false;
 }
 
 bool net_is_connected(void) {

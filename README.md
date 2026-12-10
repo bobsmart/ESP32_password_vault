@@ -85,6 +85,33 @@ So with `Server = http://1.2.3.4:8000/` the device opens `…/music/` and `…/p
 Both roots are browsable (subdirectories included) and **Back stops at the root**, then returns home.
 If a root is missing or empty the firmware falls back to the server root, so other layouts still work.
 
+## Troubleshooting WiFi
+
+`[NET] timeout, WiFi.status()=6` (or `4`) means the radio never associated — with WiFi down,
+browsing, streaming and the slideshow all fail while the test tone still works.
+
+The firmware now retries three times with a **full radio reset** between attempts
+(`WIFI_OFF` → `WIFI_STA` → `begin`) and, if all fail, scans and reports what the radio can see:
+
+```
+[NET] target 'SkyWalker', password 11 chars
+[NET] attempt 1/3
+[NET] attempt 1 failed: status 6 = disconnected (auth/assoc refused)
+...
+[NET]   'SkyWalker' visible: RSSI -54 dBm, ch 6, auth mode 3
+```
+
+| Log | Meaning |
+| :--- | :--- |
+| `SSID not found` / not in the scan list | wrong name/case, or a **5 GHz-only** SSID (ESP32 has no 5 GHz radio) |
+| visible but `status 6`, password length suspicious | wrong password — retype it, the on-screen keyboard is easy to mistype |
+| `auth mode 6` | **WPA3-only** AP; set the router to WPA2 or WPA2/WPA3 mixed |
+| `auth mode` enterprise | 802.1X, unsupported |
+| visible, right password, still refused | router-side MAC filtering or **PMF / 802.11w required** — disable it |
+
+The Settings screen shows the failure reason on the Network row and on the home screen, so the
+device is diagnosable without a serial console.
+
 ## Troubleshooting audio
 
 Two fixed buttons in the Settings footer isolate the audio chain. Neither touches HTTP or the

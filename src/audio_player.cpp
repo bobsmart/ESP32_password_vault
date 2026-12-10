@@ -16,19 +16,62 @@ static AudioOutputCydDac          s_out;
 
 static volatile bool s_busy = false;
 static volatile bool s_stop_req = false;
+static volatile bool s_play_req = false;
+static char s_req_url[192] = {0};
 static uint8_t s_vol = 60;
 static char s_url[192] = {0};
 static TaskHandle_t s_task = nullptr;
 static ap_event_cb_t s_cb = nullptr;
 static volatile bool s_tone_active = false;
 
+// Some CYD revisions gate the SC8002B amp with a SHUTDOWN pin on GPIO4 (active
+// low); on the plain 2432S028R that pin is the red LED leg, so LOW is harmless.
+static void amp_enable(void) {
+#if AUDIO_AMP_EN_PIN >= 0
+    pinMode(AUDIO_AMP_EN_PIN, OUTPUT);
+    digitalWrite(AUDIO_AMP_EN_PIN, AUDIO_AMP_EN_LEVEL);
+#endif
+}
+
 static void audio_task(void* arg) {
     (void)arg;
     Serial.println("[AP] decoder task on core 0");
 
     for (;;) {
-        if (!s_busy) {
-            vTaskDelay(pdMS_TO_TICKS(50));
+        // ---- new stream requested: the blocking HTTP open happens HERE, never
+        //      in the LVGL task (that starves the idle task and resets the board)
+        if (s_play_req) {
+            s_play_req = false;
+
+            if (s_mp3) { if (s_mp3->isRunning()) s_mp3->stop(); delete s_mp3; s_mp3 = nullptr; }
+            if (s_src) { s_src->close(); delete s_src; s_src = nullptr; }
+            s_out.stop();
+
+            amp_enable();
+
+            s_src = new AudioFileSourceHttpAuth(s_req_url, s_user, s_pass);
+            if (!s_src || !s_src->isOpen()) {
+                Serial.printf("[AP] cannot open stream: %s\n", s_req_url);
+                if (s_src) { delete s_src; s_src = nullptr; }
+                s_busy = false;
+                if (s_cb) s_cb(2);
+                continue;
+            }
+
+            s_mp3 = new AudioGeneratorMP3();
+            s_out.setVolume(s_vol);
+
+            if (!s_mp3 || !s_out.begin() || !s_mp3->begin(s_src, &s_out)) {
+                Serial.println("[AP] decoder start failed");
+                if (s_mp3) { delete s_mp3; s_mp3 = nullptr; }
+                if (s_src) { s_src->close(); delete s_src; s_src = nullptr; }
+                s_out.stop();
+                s_busy = false;
+                if (s_cb) s_cb(2);
+                continue;
+            }
+
+            Serial.printf("[AP] playing %s\n", s_req_url);
             continue;
         }
 
@@ -48,21 +91,13 @@ static void audio_task(void* arg) {
                 s_busy = false;
                 if (s_cb) s_cb(1);
             } else {
-                // let the IDLE task run; the decoder paces itself
                 vTaskDelay(1);
             }
         } else {
             s_busy = false;
+            vTaskDelay(pdMS_TO_TICKS(20));
         }
     }
-}
-
-static void amp_enable(void) {
-#if AUDIO_AMP_EN_PIN >= 0
-    pinMode(AUDIO_AMP_EN_PIN, OUTPUT);
-    digitalWrite(AUDIO_AMP_EN_PIN, AUDIO_AMP_EN_LEVEL);
-    Serial.printf("[AP] amp en GPIO%d = %d\n", AUDIO_AMP_EN_PIN, AUDIO_AMP_EN_LEVEL);
-#endif
 }
 
 bool ap_init(void) {
@@ -87,46 +122,21 @@ bool ap_play_url(const char* url) {
     if (!url || !s_task) return false;
 
     amp_enable();
-
     ap_stop();
-    delay(30);
+    delay(20);
 
-    strncpy(s_url, url, sizeof(s_url) - 1);
-    s_url[sizeof(s_url) - 1] = '\0';
+    strncpy(s_req_url, url, sizeof(s_req_url) - 1);
+    s_req_url[sizeof(s_req_url) - 1] = '\0';
 
-    s_src = new AudioFileSourceHttpAuth(s_url, s_user, s_pass);
-    if (!s_src) return false;
-
-    s_mp3 = new AudioGeneratorMP3();
-    if (!s_mp3) {
-        delete s_src; s_src = nullptr;
-        return false;
-    }
-
-    s_out.setVolume(s_vol);
-    if (!s_out.begin()) {
-        Serial.println("[AP] DAC output failed to start");
-        delete s_mp3; s_mp3 = nullptr;
-        delete s_src; s_src = nullptr;
-        if (s_cb) s_cb(2);
-        return false;
-    }
-
-    if (!s_mp3->begin(s_src, &s_out)) {
-        Serial.printf("[AP] cannot open stream: %s\n", s_url);
-        s_out.stop();
-        delete s_mp3; s_mp3 = nullptr;
-        delete s_src; s_src = nullptr;
-        if (s_cb) s_cb(2);
-        return false;
-    }
-
-    Serial.printf("[AP] streaming %s\n", s_url);
     s_busy = true;
+    s_play_req = true;
+    Serial.printf("[AP] queued %s\n", s_req_url);
     return true;
 }
 
 void ap_stop(void) {
+    s_play_req = false;
+
     if (!s_busy) {
         // still make sure the DAC is not left enabled
         s_out.stop();
