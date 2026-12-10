@@ -220,24 +220,33 @@ bool net_mdns_start(const char* hostname) {
     return true;
 }
 
-bool net_probe_url(const char* url, uint32_t timeout_ms) {
+bool net_probe_url(const char* url, const char* user, const char* pass,
+                   uint32_t timeout_ms) {
     if (!url || !url[0]) return false;
 
-    HTTPClient http;
-    WiFiClient client;
+    // static: HTTPClient + client are large, and this runs from setup()'s frame
+    static HTTPClient http;
+    static WiFiClient client;
+
     http.setConnectTimeout(timeout_ms);
     http.setTimeout(timeout_ms);
+    http.setReuse(false);
 
     if (!http.begin(client, url)) {
         Serial.printf("[SRV] cannot parse URL '%s'\n", url);
         return false;
     }
 
+    // .htpasswd: without this the probe always reports 401 even when the app's
+    // credentials are fine
+    if (user && user[0]) http.setAuthorization(user, pass ? pass : "");
+
     int code = http.GET();       // 4xx/5xx still proves the host answered
     http.end();
 
     if (code > 0) {
-        Serial.printf("[SRV] %s answered: HTTP %d\n", url, code);
+        Serial.printf("[SRV] %s answered: HTTP %d%s\n", url, code,
+                      (code == 401) ? "  (.htpasswd credentials rejected)" : "");
         return true;
     }
 

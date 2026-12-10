@@ -309,6 +309,28 @@ A blocking `HTTPClient::GET()` inside `loop()` starves the idle task for longer 
 watchdog, so the board panics and reboots — the symptom is a blank screen followed by the home
 menu. Requests are therefore dispatched to `netjob`; `loop()` only copies the result in and renders.
 
+## Stack budget
+
+`setup()` builds the UI, starts mDNS and probes the server in a single call frame, and LVGL
+event handlers run HTTP requests from the same task. The default Arduino loop-task stack (8 KB)
+overflowed — the symptom was a boot panic:
+
+```
+Guru Meditation Error: Core 1 panic'ed (InstrFetchProhibited)
+PC : 0x00000000   EXCVADDR: 0x00000000
+Backtrace: ... net_probe_url ... link_after_connect() ... setup() ... loopTask()
+```
+
+A clobbered return address shows up as a jump to address 0, which is why the backtrace points at
+the *caller* of the function that actually overflowed. `platformio.ini` sets:
+
+```
+-DARDUINO_LOOP_STACK_SIZE=16384
+```
+
+Large objects (`HTTPClient`, `WiFiClient`) are `static` in the helpers that use them rather than
+locals, to keep frames small.
+
 ## Memory budget (read this before adding buffers)
 
 The CYD has **no PSRAM**, so static DRAM (`.dram0.data` + `.dram0.bss`) is the binding constraint —

@@ -891,7 +891,7 @@ static void link_after_connect(void) {
 
     net_mdns_start("cyd");
 
-    bool ok = net_probe_url(s_cfg.server, 4000);
+    bool ok = net_probe_url(s_cfg.server, s_cfg.http_user, s_cfg.http_pass, 5000);
     s_srv_state = ok ? 1 : 2;
 
     if (!ok) {
