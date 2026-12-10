@@ -4,6 +4,8 @@
 #include <Preferences.h>
 #include <ESPmDNS.h>
 #include <HTTPClient.h>
+#include <NetworkClient.h>
+#include <lwip/dns.h>
 #include <string.h>
 
 static const char* NVS_NS = "cydmedia";
@@ -244,6 +246,100 @@ bool net_probe_url(const char* url, uint32_t timeout_ms) {
                   s_ip);
     Serial.println("[SRV] update Settings -> Server, or use http://<host>.local:8000/");
     return false;
+}
+
+// host[:port] out of an http:// URL
+static bool parse_host_port(const char* url, char* host, size_t host_len, uint16_t* port) {
+    if (!url) return false;
+
+    const char* p = url;
+    if (strncmp(p, "http://", 7) == 0) p += 7;
+    else if (strncmp(p, "https://", 8) == 0) p += 8;
+
+    size_t n = 0;
+    *port = 80;
+    while (*p && *p != '/' && *p != ':' && n + 1 < host_len) host[n++] = *p++;
+    host[n] = '\0';
+
+    if (*p == ':') {
+        p++;
+        int v = 0;
+        while (*p >= '0' && *p <= '9') v = v * 10 + (*p++ - '0');
+        if (v > 0) *port = (uint16_t)v;
+    }
+    return n > 0;
+}
+
+void net_diag_report(const char* url) {
+    Serial.println("[DIAG] ---------------- network report ----------------");
+
+    if (!net_is_connected()) {
+        Serial.printf("[DIAG] not connected: %s\n", s_status);
+        return;
+    }
+
+    IPAddress ip   = WiFi.localIP();
+    IPAddress mask = WiFi.subnetMask();
+    IPAddress gw   = WiFi.gatewayIP();
+    IPAddress dns  = WiFi.dnsIP();
+
+    Serial.printf("[DIAG] ssid   %s  ch %d  RSSI %d dBm\n",
+                  WiFi.SSID().c_str(), WiFi.channel(), WiFi.RSSI());
+    Serial.printf("[DIAG] ip     %s\n", ip.toString().c_str());
+    Serial.printf("[DIAG] mask   %s\n", mask.toString().c_str());
+    Serial.printf("[DIAG] gw     %s\n", gw.toString().c_str());
+    Serial.printf("[DIAG] dns    %s\n", dns.toString().c_str());
+
+    char host[64];
+    uint16_t port = 80;
+    if (!parse_host_port(url, host, sizeof(host), &port)) {
+        Serial.printf("[DIAG] bad URL: %s\n", url ? url : "(null)");
+        return;
+    }
+    Serial.printf("[DIAG] server %s:%u\n", host, port);
+
+    IPAddress sip;
+    if (sip.fromString(host)) {
+        Serial.printf("[DIAG] server is a literal IP (%s), no DNS needed\n", host);
+    } else {
+        Serial.printf("[DIAG] resolving %s ...\n", host);
+        if (WiFi.hostByName(host, sip) != 1) {
+            Serial.printf("[DIAG] DNS FAILED for %s (mDNS only works for .local names)\n", host);
+            return;
+        }
+        Serial.printf("[DIAG] resolved to %s\n", sip.toString().c_str());
+    }
+
+    bool same = true;
+    for (int i = 0; i < 4; i++) {
+        if ((ip[i] & mask[i]) != (sip[i] & mask[i])) same = false;
+    }
+    Serial.printf("[DIAG] subnet   server is %s this subnet (%s/%s vs %s)\n",
+                  same ? "ON" : "NOT ON",
+                  ip.toString().c_str(), mask.toString().c_str(), sip.toString().c_str());
+    if (!same) {
+        Serial.println("[DIAG]   reachable only if a router forwards between the two LANs.");
+        Serial.println("[DIAG]   A DHCP reservation only helps on the LAN it belongs to.");
+    }
+
+    NetworkClient probe;
+    probe.setTimeout(3);
+    uint32_t t0 = millis();
+    bool open = probe.connect(sip, port, 3000);
+    uint32_t ms = millis() - t0;
+    Serial.printf("[DIAG] TCP %s:%u -> %s (%lu ms)\n", sip.toString().c_str(), port,
+                  open ? "CONNECTED" : "FAILED", (unsigned long)ms);
+    if (open) probe.stop();
+
+    if (open) {
+        Serial.printf("[DIAG] server answered; if downloads still fail check HTTP auth/404\n");
+    } else if (same) {
+        Serial.println("[DIAG] same subnet but no TCP: server down, firewall, or wrong port");
+    } else {
+        Serial.println("[DIAG] different subnet and no TCP: the CYD cannot reach this server");
+        Serial.println("[DIAG]   -> join the SSID whose LAN holds 192.168.86.24, or move the server");
+    }
+    Serial.println("[DIAG] ------------------------------------------------");
 }
 
 int net_scan(char out[][NET_SSID_LEN], int max) {

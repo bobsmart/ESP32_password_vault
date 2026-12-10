@@ -109,6 +109,31 @@ The firmware now retries three times with a **full radio reset** between attempt
 | `auth mode` enterprise | 802.1X, unsupported |
 | visible, right password, still refused | router-side MAC filtering or **PMF / 802.11w required** — disable it |
 
+### Settings → Net test
+
+Runs a full report on core 0 and prints it to the serial console (tap it, then read the log):
+
+```
+[DIAG] ---------------- network report ----------------
+[DIAG] ssid   skynet  ch 2  RSSI -66 dBm
+[DIAG] ip     192.168.84.81
+[DIAG] mask   255.255.255.0
+[DIAG] gw     192.168.84.1
+[DIAG] dns    192.168.84.1
+[DIAG] server 192.168.86.24:8000
+[DIAG] server is a literal IP (192.168.86.24), no DNS needed
+[DIAG] subnet   server is NOT ON this subnet (192.168.84.81/255.255.255.0 vs 192.168.86.24)
+[DIAG]   reachable only if a router forwards between the two LANs.
+[DIAG]   A DHCP reservation only helps on the LAN it belongs to.
+[DIAG] TCP 192.168.86.24:8000 -> FAILED (3002 ms)
+[DIAG] different subnet and no TCP: the CYD cannot reach this server
+[DIAG]   -> join the SSID whose LAN holds 192.168.86.24, or move the server
+[DIAG] ------------------------------------------------
+```
+
+This distinguishes the three cases that look identical from the outside: wrong LAN,
+server down on the right LAN, and HTTP-level failures (auth/404) on a reachable host.
+
 ### The server URL is tied to the LAN it was typed on
 
 Changing networks changes the **server's** IP, not just the CYD's. The device now probes the

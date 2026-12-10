@@ -649,7 +649,7 @@ static lv_obj_t* s_settings_list = nullptr;
 static lv_obj_t* s_scan_modal = nullptr;
 
 typedef enum {
-    ROW_SSID = 0, ROW_PASS, ROW_SCAN, ROW_SERVER, ROW_HUSER, ROW_HPASS, ROW_SLIDE
+    ROW_SSID = 0, ROW_PASS, ROW_SCAN, ROW_SERVER, ROW_HUSER, ROW_HPASS, ROW_SLIDE, ROW_DIAG
 } settings_row_t;
 
 static void settings_rebuild(void);
@@ -779,6 +779,15 @@ static void open_scan_modal(void) {
 }
 
 // ---- rows ---------------------------------------------------------------
+static volatile bool s_diag_busy = false;
+
+static void diag_task(void* arg) {
+    (void)arg;
+    net_diag_report(s_cfg.server);
+    s_diag_busy = false;
+    vTaskDelete(nullptr);
+}
+
 static volatile bool s_conn_busy = false;
 static volatile bool s_conn_done = false;
 
@@ -898,6 +907,7 @@ static void settings_rebuild(void) {
         { ROW_HUSER,  LV_SYMBOL_EDIT      },
         { ROW_HPASS,  LV_SYMBOL_KEYBOARD  },
         { ROW_SLIDE,  LV_SYMBOL_IMAGE     },
+        { ROW_DIAG,   LV_SYMBOL_LIST      },
     };
     const int row_count = sizeof(rows) / sizeof(rows[0]);
 

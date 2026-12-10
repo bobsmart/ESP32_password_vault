@@ -37,6 +37,10 @@ bool net_mdns_start(const char* hostname);
 
 // Quick reachability check of a URL (used to warn when Server points at a stale IP)
 bool net_probe_url(const char* url, uint32_t timeout_ms);
+
+// Full network report: local addressing, subnet comparison against the server, DNS
+// resolution and a raw TCP connect. Prints everything to the serial console.
+void net_diag_report(const char* url);
 const char* net_ip_string(void);
 
 // WiFi.status() in words, for the UI
