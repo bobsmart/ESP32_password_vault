@@ -1001,14 +1001,17 @@ void setup(void) {
     Serial.println("=== CYD password vault ===");
 
     // ---- storage ----
+    // Display and touch buses are owned by LovyanGFX, so bring it up first and let
+    // the SD driver have its own SPI instance afterwards.
+
+
+    // ---- UI ----
+    lvgl_init();
+
     if (!vault_storage_begin()) {
         Serial.println("[BOOT] no SD card: the vault is unavailable until one is inserted");
     }
 
-    // ---- network: joined from a task, so the boot screen stays responsive ----
-
-    // ---- UI ----
-    lvgl_init();
     build_status();
     build_unlock();
     build_list();

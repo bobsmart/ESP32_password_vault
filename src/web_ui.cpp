@@ -17,7 +17,8 @@ static const uint32_t SESSION_IDLE_MS = 10UL * 60UL * 1000UL;
 static WebServer s_srv(80);
 static char      s_token[17]    = {0};
 static uint32_t  s_token_ms     = 0;
-static bool      s_started      = false;
+static bool      s_routes_done  = false;   // handlers registered
+static bool      s_listening    = false;   // socket bound (needs lwIP)
 
 static void session_start(void) {
     uint32_t r[2] = { esp_random(), esp_random() };
@@ -430,8 +431,13 @@ static void handle_wifi_forget(void) {
 // -----------------------------------------------------------------------------
 // Public
 // -----------------------------------------------------------------------------
-void web_ui_begin(void) {
-    if (s_started) return;
+// Registering handlers is harmless at boot; opening the listening socket is not.
+// Calling socket() before tcpip_init() passes a null mutex to the FreeRTOS queue
+// API and aborts the device:
+//   assert failed: xQueueSemaphoreTake queue.c:1709 (( pxQueue ))
+// So the bind happens from web_ui_loop() as soon as an interface is up.
+static void register_routes(void) {
+    if (s_routes_done) return;
 
     s_srv.on("/",        HTTP_GET,  handle_root);
     s_srv.on("/unlock",  HTTP_POST, handle_unlock);
@@ -452,11 +458,30 @@ void web_ui_begin(void) {
         s_srv.send(302, "text/plain", "");
     });
 
-    s_srv.begin();
-    s_started = true;
-    Serial.println("[WEB] management interface on port 80");
+    s_routes_done = true;
+}
+
+void web_ui_begin(void) {
+    register_routes();
 }
 
 void web_ui_loop(void) {
-    if (s_started) s_srv.handleClient();
+    register_routes();
+
+    if (!s_listening) {
+        // the radio must be initialised and an interface must have an address
+        if (WiFi.getMode() == WIFI_MODE_NULL) return;
+
+        bool sta_up = (WiFi.status() == WL_CONNECTED);
+        bool ap_up  = wifi_ap_running();
+        if (!sta_up && !ap_up) return;
+
+        s_srv.begin();
+        s_listening = true;
+        Serial.printf("[WEB] management interface listening on port 80 (%s)\n",
+                      ap_up ? "AP mode" : "station");
+        return;
+    }
+
+    s_srv.handleClient();
 }

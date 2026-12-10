@@ -241,24 +241,47 @@ static int deserialise(const uint8_t* buf, size_t len) {
 bool vault_storage_begin(void) {
     if (s_sd_ok) return true;
 
-    SPI.begin(SD_PIN_SCLK, SD_PIN_MISO, SD_PIN_MOSI, SD_PIN_CS);
+    // Dedicated SPI instance for the card: the display bus (SPI2) and the touch bus
+    // (SPI3) are owned by LovyanGFX, and re-initialising either of them from here
+    // broke the display. VSPI with the documented CYD SD pins is tried first.
+    static SPIClass sd_spi(VSPI);
 
-    // Some CYD cards need a lower clock; try fast, then slow
-    if (!SD.begin(SD_PIN_CS, SPI, 25000000)) {
-        Serial.println("[SD] retry at 10 MHz");
-        if (!SD.begin(SD_PIN_CS, SPI, 10000000)) {
-            Serial.println("[SD] mount failed - is a card inserted?");
-            return false;
+    struct { uint32_t freq; const char* label; } attempts[] = {
+        { 20000000, "20 MHz" },
+        {  4000000, "4 MHz"  },
+    };
+
+    for (int i = 0; i < 2; i++) {
+        Serial.printf("[SD] trying VSPI (clk %d, miso %d, mosi %d, cs %d) at %s\n",
+                      SD_PIN_SCLK, SD_PIN_MISO, SD_PIN_MOSI, SD_PIN_CS, attempts[i].label);
+
+        sd_spi.begin(SD_PIN_SCLK, SD_PIN_MISO, SD_PIN_MOSI, SD_PIN_CS);
+
+        if (SD.begin(SD_PIN_CS, sd_spi, attempts[i].freq)) {
+            s_sd_ok = true;
+            Serial.printf("[SD] mounted, %llu MB, card type %d\n",
+                          (unsigned long long)(SD.cardSize() / (1024ULL * 1024ULL)),
+                          (int)SD.cardType());
+            break;
         }
+
+        Serial.println("[SD] mount failed");
+        SD.end();
+        sd_spi.end();
+        delay(120);
     }
 
-    s_sd_ok = true;
-    Serial.printf("[SD] mounted, %llu MB, type %d\n",
-                  (unsigned long long)(SD.cardSize() / (1024ULL * 1024ULL)), (int)SD.cardType());
+    if (!s_sd_ok) {
+        Serial.println("[SD] no card mounted: the vault is unavailable until a FAT32 card is in");
+        return false;
+    }
 
     if (!SD.exists(VAULT_DIR)) {
         if (SD.mkdir(VAULT_DIR)) Serial.printf("[SD] created %s\n", VAULT_DIR);
         else Serial.printf("[SD] could not create %s\n", VAULT_DIR);
+    } else {
+        Serial.printf("[SD] %s present, vault %s\n", VAULT_DIR,
+                      SD.exists(VAULT_FILE) ? "found" : "absent");
     }
     return true;
 }
