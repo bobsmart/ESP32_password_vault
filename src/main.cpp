@@ -1033,7 +1033,7 @@ void loop(void) {
     wifi_loop();
 
     // scan for networks (blocking, so it runs here with the result applied after)
-    if (s_scan_request) {
+    if (s_scan_request && !s_wifi_job_busy) {
         s_scan_request = false;
         s_scan_count = wifi_scan(s_scan_ssids, 16);
         s_scan_ready = true;
@@ -1045,26 +1045,34 @@ void loop(void) {
         else if (s_lbl_wifi_msg) lv_label_set_text(s_lbl_wifi_msg, "no networks found");
     }
 
-    // join / mode switching on core 0: association can take 20+ s
-    if (s_wifi_job != 0 && !s_wifi_job_busy) {
-        s_wifi_job_done = false;
+    // join / mode switching on core 0: association can take 20+ s.
+    // NOTE: this must be guarded by s_wifi_job_done as well, otherwise the worker
+    // is re-spawned on the next iteration (before the completion handler clears the
+    // request) and several joins fight over the radio until the heap runs out:
+    //   E wifi:create wifi task: failed to create task
+    if (s_wifi_job != 0 && !s_wifi_job_busy && !s_wifi_job_done) {
+        s_wifi_job_busy = true;
         if (s_lbl_wifi_msg) lv_label_set_text(s_lbl_wifi_msg, "connecting...");
         s_scan_request = false;
         s_scan_ready = false;
 
-        xTaskCreatePinnedToCore([](void*) {
-            if (s_wifi_job == 1)      join_run(s_join_ssid, s_join_pass);
-            else if (s_wifi_job == 2) {
-                s_wifi_job_ok = wifi_set_ap_only(true);
-                s_wifi_job_busy = false;
-                s_wifi_job_done = true;
-            } else if (s_wifi_job == 3) {
-                s_wifi_job_ok = wifi_set_ap_only(false);
-                s_wifi_job_busy = false;
-                s_wifi_job_done = true;
-            }
-            vTaskDelete(nullptr);
-        }, "wifijob", 8192, nullptr, 1, nullptr, 0);
+        if (xTaskCreatePinnedToCore([](void*) {
+                if (s_wifi_job == 1)      join_run(s_join_ssid, s_join_pass);
+                else if (s_wifi_job == 2) {
+                    s_wifi_job_ok = wifi_set_ap_only(true);
+                    s_wifi_job_busy = false;
+                    s_wifi_job_done = true;
+                } else if (s_wifi_job == 3) {
+                    s_wifi_job_ok = wifi_set_ap_only(false);
+                    s_wifi_job_busy = false;
+                    s_wifi_job_done = true;
+                }
+                vTaskDelete(nullptr);
+            }, "wifijob", 8192, nullptr, 1, nullptr, 0) != pdPASS) {
+            Serial.println("[WIFI] job task create failed (out of memory)");
+            s_wifi_job_busy = false;
+            s_wifi_job = 0;
+        }
     }
 
     if (s_wifi_job_done) {

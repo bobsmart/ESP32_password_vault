@@ -237,15 +237,22 @@ static bool sta_connect(uint32_t timeout_ms) {
     uint32_t per = timeout_ms / attempts;
 
     for (int a = 1; a <= attempts; a++) {
-        // full radio reset: begin() on a half-associated driver never connects
-        WiFi.mode(WIFI_OFF);
-        delay(200);
-        WiFi.mode(WIFI_STA);
-        delay(120);
+        // A full radio reset helps when the driver is half-associated, but each
+        // deinit/init cycle allocates the WiFi task again. Do it only from the
+        // second attempt, and never when heap is tight (that produced
+        // "create wifi task: failed to create task").
+        bool need_reset = (a > 1) || (WiFi.getMode() != WIFI_STA);
+        if (need_reset && ESP.getFreeHeap() > 40000) {
+            WiFi.mode(WIFI_OFF);
+            delay(400);
+            WiFi.mode(WIFI_STA);
+            delay(200);
+        }
         WiFi.setSleep(false);
         WiFi.setAutoReconnect(true);
 
-        Serial.printf("[WIFI] attempt %d/%d -> '%s'\n", a, attempts, s_ssid);
+        Serial.printf("[WIFI] attempt %d/%d -> '%s' (heap %u)\n",
+                      a, attempts, s_ssid, (unsigned)ESP.getFreeHeap());
         WiFi.begin(s_ssid, s_pass);
 
         uint32_t t0 = millis();
@@ -264,8 +271,9 @@ static bool sta_connect(uint32_t timeout_ms) {
                           s_ip, s_gw, WiFi.RSSI(), WiFi.channel());
             return true;
         }
-        Serial.printf("[WIFI] attempt %d failed, status %d\n", a, (int)WiFi.status());
-        delay(250);
+        Serial.printf("[WIFI] attempt %d failed, status %d (heap %u)\n",
+                      a, (int)WiFi.status(), (unsigned)ESP.getFreeHeap());
+        delay(500);
     }
 
     s_state = WIFI_STATE_FAILED;
@@ -412,7 +420,8 @@ bool wifi_join(const char* ssid, const char* pass) {
     prefs.end();
 
     portal_stop();               // the AP and the station role fight for the radio
-    delay(200);
+    delay(400);
+    Serial.printf("[WIFI] joining '%s' (heap %u)\n", s_ssid, (unsigned)ESP.getFreeHeap());
 
     if (sta_connect(24000)) {
         Serial.printf("[WIFI] joined '%s', IP %s\n", s_ssid, s_ip);
