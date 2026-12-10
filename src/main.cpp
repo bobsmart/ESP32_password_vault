@@ -202,6 +202,47 @@ static lv_obj_t* mk_button(lv_obj_t* parent, const char* text, int x, int y, int
     return b;
 }
 
+// A settings row with two fixed columns, so a long value never crowds the caption:
+//   [ 6 .. 110 ] caption      [ 116 .. 306 ] value, right aligned
+#define ROW_H      30
+#define ROW_CAP_W  104
+#define ROW_VAL_X  116
+#define ROW_VAL_W  (SCR_W - 16 - ROW_VAL_X - 6)
+
+static lv_obj_t* mk_row(lv_obj_t* parent, int y, const char* caption, uint32_t colour,
+                        lv_obj_t** value_out, lv_event_cb_t cb) {
+    lv_obj_t* b = lv_btn_create(parent);
+    lv_obj_set_size(b, SCR_W - 16, ROW_H);
+    lv_obj_set_pos(b, 8, y);
+    lv_obj_set_style_radius(b, 8, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(b, lv_color_hex(0x1A1A22), LV_PART_MAIN);
+    lv_obj_set_style_border_color(b, lv_color_hex(0x333344), LV_PART_MAIN);
+    lv_obj_set_style_border_width(b, 1, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(b, 0, LV_PART_MAIN);
+    if (cb) lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t* cap = lv_label_create(b);
+    lv_label_set_text(cap, caption);
+    lv_obj_set_width(cap, ROW_CAP_W);
+    lv_label_set_long_mode(cap, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_align(cap, LV_TEXT_ALIGN_LEFT, LV_PART_MAIN);
+    lv_obj_set_style_text_color(cap, lv_color_hex(0x8888AA), LV_PART_MAIN);
+    lv_obj_set_style_text_font(cap, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_set_pos(cap, 6, 9);
+
+    lv_obj_t* val = lv_label_create(b);
+    lv_label_set_text(val, "-");
+    lv_obj_set_width(val, ROW_VAL_W);
+    lv_label_set_long_mode(val, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_align(val, LV_TEXT_ALIGN_RIGHT, LV_PART_MAIN);
+    lv_obj_set_style_text_color(val, lv_color_hex(colour), LV_PART_MAIN);
+    lv_obj_set_style_text_font(val, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_set_pos(val, ROW_VAL_X, 9);
+
+    if (value_out) *value_out = val;
+    return b;
+}
+
 static void show_screen(lv_obj_t* target) {
     lv_obj_t* all[6] = { s_scr_status, s_scr_unlock, s_scr_list, s_scr_detail, s_scr_add, s_scr_wifi };
     for (int i = 0; i < 6; i++) {
@@ -690,31 +731,10 @@ static void build_add(void) {
         { "Note",     add_note_cb, &s_lbl_add_note },
     };
 
-    int y = TOP_H + 4;
+    int y = TOP_H + 2;
     for (int i = 0; i < 4; i++) {
-        lv_obj_t* b = lv_btn_create(s_scr_add);
-        lv_obj_set_size(b, SCR_W - 16, 30);
-        lv_obj_set_pos(b, 8, y);
-        lv_obj_set_style_radius(b, 8, LV_PART_MAIN);
-        lv_obj_set_style_bg_color(b, lv_color_hex(0x1A1A22), LV_PART_MAIN);
-        lv_obj_set_style_border_color(b, lv_color_hex(0x333344), LV_PART_MAIN);
-        lv_obj_set_style_border_width(b, 1, LV_PART_MAIN);
-        lv_obj_add_event_cb(b, rows[i].cb, LV_EVENT_CLICKED, NULL);
-
-        lv_obj_t* cap = lv_label_create(b);
-        lv_label_set_text(cap, rows[i].label);
-        lv_obj_set_style_text_color(cap, lv_color_hex(0x666677), LV_PART_MAIN);
-        lv_obj_set_style_text_font(cap, &lv_font_montserrat_12, LV_PART_MAIN);
-        lv_obj_align(cap, LV_ALIGN_LEFT_MID, 6, 0);
-
-        lv_obj_t* val = lv_label_create(b);
-        lv_label_set_text(val, "-");
-        lv_obj_set_style_text_color(val, lv_color_hex(0xE8E8F0), LV_PART_MAIN);
-        lv_obj_set_style_text_font(val, &lv_font_montserrat_12, LV_PART_MAIN);
-        lv_obj_align(val, LV_ALIGN_RIGHT_MID, -6, 0);
-        *rows[i].out = val;
-
-        y += 34;
+        mk_row(s_scr_add, y, rows[i].label, 0xE8E8F0, rows[i].out, rows[i].cb);
+        y += ROW_H + 3;
     }
 
     mk_button(s_scr_add, LV_SYMBOL_SAVE "  Save", 8, SCR_H - 38, SCR_W - 16, 30,
@@ -909,45 +929,21 @@ static void build_wifi(void) {
     mk_topbar(s_scr_wifi, "WiFi setup", wifi_back_cb);
 
     struct { const char* cap; lv_event_cb_t cb; lv_obj_t** out; uint32_t colour; } rows[] = {
-        { "AP name",     ap_ssid_cb,     &s_lbl_ap_ssid,  0x00E5FF },
-        { "AP password", ap_pass_cb,     &s_lbl_ap_pass,  0x00E5FF },
-        { "Stay in AP mode", mode_toggle_cb, &s_lbl_mode, 0xFFAA00 },
-        { "Join a network",  join_network_cb, &s_lbl_wifi_net, 0x66DD88 },
+        { "AP name",     ap_ssid_cb,         &s_lbl_ap_ssid,  0x00E5FF },
+        { "AP password", ap_pass_cb,         &s_lbl_ap_pass,  0x00E5FF },
+        { "AP mode",     mode_toggle_cb,     &s_lbl_mode,     0xFFAA00 },
+        { "Join network", join_network_cb,   &s_lbl_wifi_net, 0x66DD88 },
     };
 
     int y = TOP_H + 4;
     for (int i = 0; i < 4; i++) {
-        lv_obj_t* b = lv_btn_create(s_scr_wifi);
-        lv_obj_set_size(b, SCR_W - 16, 30);
-        lv_obj_set_pos(b, 8, y);
-        lv_obj_set_style_radius(b, 8, LV_PART_MAIN);
-        lv_obj_set_style_bg_color(b, lv_color_hex(0x1A1A22), LV_PART_MAIN);
-        lv_obj_set_style_border_color(b, lv_color_hex(0x333344), LV_PART_MAIN);
-        lv_obj_set_style_border_width(b, 1, LV_PART_MAIN);
-        lv_obj_add_event_cb(b, rows[i].cb, LV_EVENT_CLICKED, NULL);
-
-        lv_obj_t* cap = lv_label_create(b);
-        lv_label_set_text(cap, rows[i].cap);
-        lv_obj_set_style_text_color(cap, lv_color_hex(0x666677), LV_PART_MAIN);
-        lv_obj_set_style_text_font(cap, &lv_font_montserrat_12, LV_PART_MAIN);
-        lv_obj_align(cap, LV_ALIGN_LEFT_MID, 6, 0);
-
-        lv_obj_t* val = lv_label_create(b);
-        lv_label_set_text(val, "-");
-        lv_obj_set_style_text_color(val, lv_color_hex(rows[i].colour), LV_PART_MAIN);
-        lv_obj_set_style_text_font(val, &lv_font_montserrat_12, LV_PART_MAIN);
-        lv_obj_set_width(val, 190);
-        lv_label_set_long_mode(val, LV_LABEL_LONG_DOT);
-        lv_obj_align(val, LV_ALIGN_RIGHT_MID, -6, 0);
-        *rows[i].out = val;
-
-        y += 34;
+        mk_row(s_scr_wifi, y, rows[i].cap, rows[i].colour, rows[i].out, rows[i].cb);
+        y += ROW_H + 4;
     }
 
     mk_button(s_scr_wifi, LV_SYMBOL_TRASH "  Forget network", 8, y + 2, 150, 28,
               forget_cb, 0xFF6666);
 
-    // the shared status line lives on the status screen; give this one its own
     s_lbl_wifi_msg = lv_label_create(s_scr_wifi);
     lv_label_set_text_fmt(s_lbl_wifi_msg, "AP: %s  -  %s", wifi_ap_ssid(), wifi_ap_url());
     lv_obj_set_width(s_lbl_wifi_msg, SCR_W - 16);
