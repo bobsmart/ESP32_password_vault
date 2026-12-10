@@ -37,6 +37,7 @@ static void ap_credentials_load_or_create(void) {
         uint64_t mac = ESP.getEfuseMac();
         snprintf(s_ap_ssid, sizeof(s_ap_ssid), "CYD-Vault-%04X", (unsigned)(mac & 0xFFFF));
         prefs.putString("apssid", s_ap_ssid);
+        Serial.printf("[NVS] AP name generated: '%s'\n", s_ap_ssid);
     } else {
         strncpy(s_ap_ssid, ssid.c_str(), sizeof(s_ap_ssid) - 1);
         s_ap_ssid[sizeof(s_ap_ssid) - 1] = '\0';
@@ -54,32 +55,48 @@ static void ap_credentials_load_or_create(void) {
     }
 
     prefs.end();
-    Serial.printf("[WIFI] AP '%s' pass '%s'\n", s_ap_ssid, s_ap_pass);
+    Serial.printf("[NVS] AP credentials %s: '%s' / '%s'\n",
+                  (ssid.length() ? "loaded" : "created"), s_ap_ssid, s_ap_pass);
 }
 
 static void credentials_load(void) {
     Preferences prefs;
     prefs.begin(NVS_NS, true);
-    String ssid = prefs.getString("ssid", "");
-    String pass = prefs.getString("pass", "");
-    s_ap_only = prefs.getBool("aponly", false);
+    String ssid   = prefs.getString("ssid", "");
+    String pass   = prefs.getString("pass", "");
+    bool   aponly = prefs.getBool("aponly", false);
+    bool   verified = prefs.getBool("verified", false);
     prefs.end();
 
+    s_ap_only    = aponly;
     s_configured = (ssid.length() > 0);
+
     strncpy(s_ssid, ssid.c_str(), sizeof(s_ssid) - 1);
     s_ssid[sizeof(s_ssid) - 1] = '\0';
     strncpy(s_pass, pass.c_str(), sizeof(s_pass) - 1);
     s_pass[sizeof(s_pass) - 1] = '\0';
 
-    Serial.printf("[WIFI] stored ssid '%s' (%s)\n", s_ssid, s_configured ? "configured" : "none");
+    if (s_configured) {
+        Serial.printf("[NVS] stored network '%s'%s%s - reusing it\n",
+                      s_ssid,
+                      verified ? " (verified)" : "",
+                      s_ap_only ? ", but AP-only mode is set" : "");
+    } else {
+        Serial.println("[NVS] no stored network - starting the setup access point");
+    }
 }
 
+// Written only after a successful association, so a typo never becomes the
+// configuration that is retried on every boot.
 static void credentials_save(const char* ssid, const char* pass) {
     Preferences prefs;
     prefs.begin(NVS_NS, false);
     prefs.putString("ssid", ssid ? ssid : "");
     prefs.putString("pass", pass ? pass : "");
+    prefs.putBool("aponly", false);      // joining a network leaves AP-only mode
+    prefs.putBool("verified", true);
     prefs.end();
+    Serial.printf("[NVS] saved network '%s' (reused on next boot)\n", ssid ? ssid : "");
 }
 
 // -----------------------------------------------------------------------------
@@ -405,30 +422,41 @@ int wifi_scan(char out[][WIFI_SSID_LEN], int max) {
 bool wifi_join(const char* ssid, const char* pass) {
     if (!ssid || !ssid[0]) return false;
 
-    credentials_save(ssid, pass ? pass : "");
+    // Remember what was configured before, so a failed attempt leaves the device
+    // exactly as it was instead of replacing a working network with a typo.
+    char prev_ssid[WIFI_SSID_LEN] = {0};
+    char prev_pass[WIFI_PASS_LEN] = {0};
+    bool prev_configured = s_configured;
+    bool prev_ap_only    = s_ap_only;
+    strncpy(prev_ssid, s_ssid, sizeof(prev_ssid) - 1);
+    strncpy(prev_pass, s_pass, sizeof(prev_pass) - 1);
 
     strncpy(s_ssid, ssid, sizeof(s_ssid) - 1);
     s_ssid[sizeof(s_ssid) - 1] = '\0';
     strncpy(s_pass, pass ? pass : "", sizeof(s_pass) - 1);
     s_pass[sizeof(s_pass) - 1] = '\0';
     s_configured = true;
-
-    s_ap_only = false;
-    Preferences prefs;
-    prefs.begin(NVS_NS, false);
-    prefs.putBool("aponly", false);
-    prefs.end();
+    s_ap_only    = false;
 
     portal_stop();               // the AP and the station role fight for the radio
     delay(400);
     Serial.printf("[WIFI] joining '%s' (heap %u)\n", s_ssid, (unsigned)ESP.getFreeHeap());
 
     if (sta_connect(24000)) {
-        Serial.printf("[WIFI] joined '%s', IP %s\n", s_ssid, s_ip);
+        credentials_save(s_ssid, s_pass);     // persist only a configuration that worked
+        Serial.printf("[WIFI] joined '%s', IP %s - stored for the next boot\n", s_ssid, s_ip);
         return true;
     }
 
-    Serial.println("[WIFI] join failed, raising the setup AP again");
+    // failed: restore the previous state, NVS was never touched
+    strncpy(s_ssid, prev_ssid, sizeof(s_ssid) - 1);
+    s_ssid[sizeof(s_ssid) - 1] = '\0';
+    strncpy(s_pass, prev_pass, sizeof(s_pass) - 1);
+    s_pass[sizeof(s_pass) - 1] = '\0';
+    s_configured = prev_configured;
+    s_ap_only    = prev_ap_only;
+
+    Serial.println("[WIFI] join failed - previous configuration kept, raising the setup AP");
     portal_start();
     return false;
 }
@@ -482,14 +510,20 @@ bool wifi_set_ap_credentials(const char* ssid, const char* pass) {
     prefs.putString("appass", s_ap_pass);
     prefs.end();
 
-    Serial.printf("[WIFI] AP credentials updated: '%s' / '%s'\n", s_ap_ssid, s_ap_pass);
+    Serial.printf("[NVS] AP credentials saved: '%s' / '%s'\n", s_ap_ssid, s_ap_pass);
 
-    // softAP() while an AP is already up keeps the old SSID until it is restarted
+    // Re-key the AP in place: starting the portal again would register the same
+    // HTTP handlers twice.  WiFi.softAP() with new credentials takes effect after
+    // an AP restart, which does not affect the web server bound to the interface.
     if (s_server_up) {
-        WiFi.softAPdisconnect(true);
-        delay(150);
-        s_server_up = false;
-        portal_start();
+        WiFi.softAPdisconnect(false);
+        delay(200);
+        bool ok = WiFi.softAP(s_ap_ssid, s_ap_pass);
+        delay(200);
+        Serial.printf("[WIFI] softAP restarted with new credentials: %s, ip %s\n",
+                      ok ? "ok" : "FAILED", WiFi.softAPIP().toString().c_str());
+        strncpy(s_ip, WiFi.softAPIP().toString().c_str(), sizeof(s_ip) - 1);
+        s_ip[sizeof(s_ip) - 1] = '\0';
     }
     return true;
 }

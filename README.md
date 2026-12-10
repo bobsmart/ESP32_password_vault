@@ -88,9 +88,30 @@ refreshes itself as the address changes.
 | Join a network | scan, pick an SSID, type the password, connect |
 | Forget network | delete the saved credentials and raise the AP again |
 
-The mode preference is stored in NVS (`aponly`), so a device told to stay in AP mode keeps doing
-so after a reboot. Joining a network clears it. Both actions run on a worker task, and on success
-the app returns to the status screen, which now shows the new IP.
+### What is remembered across reboots
+
+Everything is in NVS (namespace `cydwifi`), so a power cycle keeps the device configured:
+
+| Key | Written when | Effect at boot |
+| :--- | :--- | :--- |
+| `ssid` / `pass` | **only after a join succeeds** | the stored network is joined automatically (3 attempts) |
+| `verified` | with a successful join | marks the stored network as proven working |
+| `aponly` | "AP mode" toggle, or a successful join (cleared) | skip the station connection and stay an access point |
+| `apssid` / `appass` | AP name / AP password edits (or generated once) | the setup AP comes up with those credentials |
+
+A **failed** join changes nothing: the attempt is made with the new details held in RAM, and on
+failure the previous configuration is restored and the setup AP returns — so a mistyped password
+never replaces a network that was working. The log makes it explicit:
+
+```
+[NVS] stored network 'skynet' (verified) - reusing it      <- boot
+[NVS] saved network 'skynet' (reused on next boot)         <- after a successful join
+[NVS] AP credentials loaded: 'CYD-Vault-8F3A' / 'K7M4QPX2' <- boot
+[NVS] AP credentials saved: 'Vault-Desk' / 'M4KX9TRA'      <- after an AP edit
+```
+
+Renaming the AP re-keys it in place: `softAP()` is restarted with the new credentials, but the web
+server is not re-registered (doing that used to attach the same handlers twice).
 
 ## Using it
 
