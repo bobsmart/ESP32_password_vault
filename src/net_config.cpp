@@ -359,10 +359,12 @@ void net_diag_report(const char* url) {
 int net_scan(char out[][NET_SSID_LEN], int max) {
     if (max <= 0) return 0;
 
+    // Scanning does NOT require dropping the association; doing so left the
+    // device offline afterwards (every later HTTP request failed with -1).
+    bool was_connected = net_is_connected();
+
     WiFi.persistent(false);
-    WiFi.mode(WIFI_STA);
-    WiFi.disconnect(true, true);
-    delay(100);
+    if (WiFi.getMode() != WIFI_STA) WiFi.mode(WIFI_STA);
 
     Serial.println("[NET] scanning...");
     int found = WiFi.scanNetworks(false, false);   // blocking, no hidden
@@ -382,5 +384,11 @@ int net_scan(char out[][NET_SSID_LEN], int max) {
         n++;
     }
     WiFi.scanDelete();
+
+    if (was_connected && !net_is_connected()) {
+        Serial.println("[NET] association dropped during the scan - reconnect in Settings");
+        s_connected = false;
+        strncpy(s_status, "reconnect needed", sizeof(s_status) - 1);
+    }
     return n;
 }

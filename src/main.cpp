@@ -519,6 +519,14 @@ static void back_to_home_cb(lv_event_t* e) {
 static void browse_request(const char* url) {
     strncpy(s_dir_url, url, sizeof(s_dir_url) - 1);
     s_dir_url[sizeof(s_dir_url) - 1] = '\0';
+
+    if (!net_is_connected()) {
+        // no link: render the offline screen instead of a request that returns -1
+        s_entry_count = 0;
+        browse_render();
+        return;
+    }
+
     browse_show_loading();
     net_start(JOB_LIST, s_dir_url);
 }
@@ -706,10 +714,11 @@ typedef enum {
 
 static void settings_rebuild(void);
 static void open_scan_modal(void);
+static void apply_and_connect(void);
 
 static void edit_close(void) {
     if (s_edit_modal) {
-        lv_obj_del(s_edit_modal);
+        lv_obj_del_async(s_edit_modal);   // never delete from inside its own event
         s_edit_modal = nullptr;
     }
     s_edit_target = nullptr;
@@ -775,7 +784,12 @@ static void edit_field(const char* title, char* buf, size_t cap, bool password) 
 // ---- WiFi scan picker -----------------------------------------------------
 static void scan_close_cb(lv_event_t* e) {
     (void)e;
-    if (s_scan_modal) { lv_obj_del(s_scan_modal); s_scan_modal = nullptr; }
+    // lv_obj_del() here would free the button whose event is running -> heap
+    // corruption that surfaced later as a panic in an unrelated task
+    if (s_scan_modal) {
+        lv_obj_del_async(s_scan_modal);
+        s_scan_modal = nullptr;
+    }
 }
 
 static void scan_pick_cb(lv_event_t* e) {
@@ -787,6 +801,11 @@ static void scan_pick_cb(lv_event_t* e) {
     }
     scan_close_cb(e);
     settings_rebuild();
+
+    if (!net_is_connected() && s_edit_ssid[0] && s_edit_pass[0]) {
+        Serial.println("[SET] link is down after the scan, reconnecting");
+        apply_and_connect();
+    }
 }
 
 static void open_scan_modal(void) {
