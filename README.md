@@ -170,6 +170,27 @@ A blocking `HTTPClient::GET()` inside `loop()` starves the idle task for longer 
 watchdog, so the board panics and reboots — the symptom is a blank screen followed by the home
 menu. Requests are therefore dispatched to `netjob`; `loop()` only copies the result in and renders.
 
+## Memory budget (read this before adding buffers)
+
+The CYD has **no PSRAM**, so static DRAM (`.dram0.data` + `.dram0.bss`) is the binding constraint —
+a few tens of KB, not the 320 KB that PlatformIO's "RAM %" implies. The link fails with
+`section .dram0.bss will not fit in region dram0_0_seg` when it runs out.
+
+Current figures (xtensa-esp32-elf-size):
+
+| Section | Bytes |
+| :--- | :--- |
+| `.dram0.data` | 25,964 |
+| `.dram0.bss` | 63,200 |
+| **static DRAM total** | **89,164** |
+
+Rules that keep it there:
+
+* **Big tables go on the heap** — the file-entry table (~16 KB) is `calloc`'d at boot, not a static
+  array. Do the same for anything over ~1 KB.
+* LVGL draw buffers are `heap_caps_malloc`'d (2 × 320 × 20 px = 25 KB) — leave them there.
+* Don't keep two copies of the listing: the worker task fills the one shared table directly.
+
 ## Known limitations
 
 * 8-bit DAC through a ~4 kHz filter — podcasts/audiobooks sound fine, music is muffled

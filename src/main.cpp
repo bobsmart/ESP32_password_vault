@@ -58,8 +58,8 @@ typedef enum { MODE_MUSIC = 0, MODE_IMAGES = 1 } browse_mode_t;
 static browse_mode_t s_mode = MODE_MUSIC;
 
 static char s_dir_url[NET_SERVER_LEN + 96];
-static rd_entry_t s_entries[RD_MAX_ENTRIES];
-static int s_entry_count = 0;
+static rd_entry_t*     s_entries = nullptr;   // heap: 64 entries = 16 KB of .bss otherwise
+static volatile int    s_entry_count = 0;
 
 static char s_root_url[NET_SERVER_LEN + 8];   // <server>/music/ or <server>/pics/
 static char s_play_url[NET_SERVER_LEN + 96];
@@ -185,9 +185,6 @@ static volatile bool   s_job_done = false;
 static char            s_job_url[NET_SERVER_LEN + 96];
 static char            s_img_url[NET_SERVER_LEN + 96];
 
-static rd_entry_t      s_fetched[RD_MAX_ENTRIES];
-static volatile int    s_fetched_count = 0;
-
 static uint8_t*        s_img_buf = nullptr;
 static volatile size_t s_img_len = 0;
 
@@ -251,9 +248,10 @@ static void net_job_task(void* arg) {
     (void)arg;
 
     if (s_job_kind == JOB_LIST) {
-        int n = rd_list(s_job_url, s_cfg.http_user, s_cfg.http_pass,
-                        s_fetched, RD_MAX_ENTRIES);
-        s_fetched_count = n;
+        int n = s_entries ? rd_list(s_job_url, s_cfg.http_user, s_cfg.http_pass,
+                                    s_entries, RD_MAX_ENTRIES)
+                          : 0;
+        s_entry_count = n;
         s_job_ok = true;                 // "0 entries" is a valid result
     } else if (s_job_kind == JOB_IMAGE) {
         uint8_t* b = nullptr;
@@ -293,6 +291,7 @@ static void net_start(int kind, const char* url) {
 
 static int slideshow_collect(int* idxs, int cap) {
     int n = 0;
+    if (!s_entries) return 0;
     for (int i = 0; i < s_entry_count && n < cap; i++) {
         if (!s_entries[i].is_dir && rd_is_image(s_entries[i].name)) idxs[n++] = i;
     }
@@ -490,12 +489,9 @@ static void open_browse(browse_mode_t mode) {
 }
 
 static void browse_on_loaded(void) {
-    // copy the worker's result into the UI-visible array
-    int n = s_fetched_count;
+    int n = s_entry_count;
     if (n < 0) n = 0;
     if (n > RD_MAX_ENTRIES) n = RD_MAX_ENTRIES;
-    memcpy(s_entries, s_fetched, sizeof(rd_entry_t) * (size_t)n);
-    s_entry_count = n;
 
     // <server>/music or <server>/pics missing? fall back to the server root once
     if (n == 0 && strcmp(s_dir_url, s_cfg.server) != 0) {
@@ -570,7 +566,7 @@ static void entry_click_cb(lv_event_t* e) {
 }
 
 static void browse_render(void) {
-    if (!s_list) return;
+    if (!s_list || !s_entries) return;
     lv_obj_clean(s_list);
 
     if (s_lbl_browse_title) {
@@ -1041,6 +1037,10 @@ void setup() {
     Serial.begin(115200);
     delay(300);
     Serial.println("\n=== CYD network media client ===");
+
+    // 16 KB of file entries: heap, because .bss is nearly exhausted on the CYD
+    s_entries = (rd_entry_t*)calloc(RD_MAX_ENTRIES, sizeof(rd_entry_t));
+    if (!s_entries) Serial.println("[MEM] entry table allocation failed");
 
     net_config_load(&s_cfg);
     ap_set_volume(s_cfg.volume);
