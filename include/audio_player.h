@@ -25,6 +25,9 @@ void ap_set_volume(uint8_t pct);
 
 // 1 kHz sine straight to the DAC - proves the output path without any decoding
 bool ap_test_tone(uint32_t ms);
+
+// Square-wave clicks through the DAC oneshot driver (independent of the DMA path)
+bool ap_test_click(uint32_t ms);
 uint8_t ap_get_volume(void);
 
 void ap_set_event_cb(ap_event_cb_t cb);

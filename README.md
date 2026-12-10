@@ -87,14 +87,26 @@ If a root is missing or empty the firmware falls back to the server root, so oth
 
 ## Troubleshooting audio
 
-**Settings → `🔊 Test tone`** (fixed button at the bottom left, no scrolling needed) writes a
-1.5 s, 1 kHz sine straight to the DAC, bypassing HTTP and the MP3 decoder. It isolates the
-hardware path from the streaming path:
+Two fixed buttons in the Settings footer isolate the audio chain. Neither touches HTTP or the
+MP3 decoder:
 
-| Test tone | Meaning |
+* **`🔊 Tone`** — 1.5 s, 1 kHz sine through the continuous (DMA) DAC driver
+* **`🔔 Click`** — 2 s, ~4 Hz square through `dac_oneshot`, a completely separate driver that
+  bypasses DMA. If Tone is silent but Click is audible (or vice versa), the fault is in that
+  driver path, not the speaker.
+
+**Amplifier enable:** `AUDIO_AMP_EN_PIN` in `include/pin_config.h` (default GPIO4, active low).
+Most ESP32-2432S028R boards have the amp permanently on and use GPIO4 for the red LED leg, so
+driving it low is harmless; some revisions gate the amp's SHUTDOWN pin on GPIO4, and on those
+audio stays silent until it is driven low.
+
+Interpretation:
+
+| Result | Meaning |
 | :--- | :--- |
-| audible | DAC, amp and speaker are fine — the problem is the stream or the decoder |
-| silent | hardware: no speaker on the JST connector, or the amp is not powered |
+| Tone audible | DAC, amp and speaker are fine — the problem is the stream or the decoder |
+| Click audible but Tone silent | the continuous/DMA DAC path is at fault |
+| Both silent | hardware: no speaker in the **P4** 1.25 mm JST connector, or the amp is not enabled |
 
 The serial log walks the whole path:
 

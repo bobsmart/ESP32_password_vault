@@ -40,6 +40,15 @@
 #define TOUCH_MIRROR_X   1
 #define TOUCH_MIRROR_Y   0
 
+// --- Audio amplifier enable ---
+// Most ESP32-2432S028R boards have the SC8002B/LTK8002D amp permanently on and
+// use GPIO4 for the red RGB LED leg, so driving it LOW is harmless there.
+// Some revisions put the amp's SHUTDOWN pin on GPIO4 (active low) instead -- on
+// those, audio is silent until this line is driven LOW.
+// Set to -1 to disable entirely.
+#define AUDIO_AMP_EN_PIN    4
+#define AUDIO_AMP_EN_LEVEL  0
+
 // --- Touch (XPT2046, resistive, own SPI bus) ---
 #define TOUCH_PIN_MOSI   32
 #define TOUCH_PIN_MISO   39

@@ -1,10 +1,12 @@
 #include "audio_player.h"
 #include "audio_out_cyd.h"
+#include "pin_config.h"
 
 #include <Arduino.h>
 #include "audio_source_http.h"
 #include <AudioGeneratorMP3.h>
 #include <math.h>
+#include <driver/dac_oneshot.h>
 
 static AudioFileSourceHttpAuth*   s_src = nullptr;
 static char s_user[33] = {0};
@@ -55,8 +57,18 @@ static void audio_task(void* arg) {
     }
 }
 
+static void amp_enable(void) {
+#if AUDIO_AMP_EN_PIN >= 0
+    pinMode(AUDIO_AMP_EN_PIN, OUTPUT);
+    digitalWrite(AUDIO_AMP_EN_PIN, AUDIO_AMP_EN_LEVEL);
+    Serial.printf("[AP] amp en GPIO%d = %d\n", AUDIO_AMP_EN_PIN, AUDIO_AMP_EN_LEVEL);
+#endif
+}
+
 bool ap_init(void) {
     if (s_task) return true;
+
+    amp_enable();
 
     BaseType_t ok = xTaskCreatePinnedToCore(
         audio_task, "mp3_task", 10240, NULL, 5, &s_task, 0 /* core 0 */);
@@ -73,6 +85,8 @@ bool ap_init(void) {
 
 bool ap_play_url(const char* url) {
     if (!url || !s_task) return false;
+
+    amp_enable();
 
     ap_stop();
     delay(30);
@@ -162,6 +176,8 @@ void ap_set_auth(const char* user, const char* pass) {
 static void tone_task(void* arg) {
     uint32_t ms = (uint32_t)(uintptr_t)arg;
 
+    amp_enable();
+
     AudioOutputCydDac out;
     out.setVolume(70);
     out.SetRate(44100);
@@ -207,6 +223,62 @@ bool ap_test_tone(uint32_t ms) {
         return false;
     }
     Serial.printf("[TONE] playing %u ms at 1 kHz, DAC channel 2\n", (unsigned)ms);
+    return true;
+}
+
+// -----------------------------------------------------------------------------
+// Click test: dac_oneshot (no DMA, no continuous mode) - isolates the analog path
+// -----------------------------------------------------------------------------
+static void click_task(void* arg) {
+    uint32_t ms = (uint32_t)(uintptr_t)arg;
+
+    amp_enable();
+    ap_stop();                 // the continuous channel must be released first
+    delay(60);
+
+    dac_oneshot_config_t cfg = {};
+    cfg.chan_id = DAC_CHAN_1;  // GPIO26
+
+    dac_oneshot_handle_t h = nullptr;
+    esp_err_t err = dac_oneshot_new_channel(&cfg, &h);
+    if (err != ESP_OK) {
+        Serial.printf("[CLICK] dac_oneshot_new_channel failed: %s\n", esp_err_to_name(err));
+        s_tone_active = false;
+        vTaskDelete(nullptr);
+        return;
+    }
+
+    dac_oneshot_output_voltage(h, 128);
+    delay(30);
+
+    uint32_t t0 = millis();
+    bool high = false;
+    int edges = 0;
+    while (millis() - t0 < ms) {
+        dac_oneshot_output_voltage(h, high ? 255 : 0);
+        high = !high;
+        edges++;
+        delay(120);            // ~4 Hz square: clearly audible clicks
+    }
+
+    dac_oneshot_output_voltage(h, 128);
+    delay(20);
+    dac_oneshot_del_channel(h);
+
+    s_tone_active = false;
+    Serial.printf("[CLICK] %d edges written over %u ms\n", edges, (unsigned)ms);
+    vTaskDelete(nullptr);
+}
+
+bool ap_test_click(uint32_t ms) {
+    if (s_tone_active) return false;
+    s_tone_active = true;
+    if (xTaskCreatePinnedToCore(click_task, "click", 4096, (void*)(uintptr_t)ms, 4, nullptr, 0) != pdPASS) {
+        Serial.println("[CLICK] task create failed");
+        s_tone_active = false;
+        return false;
+    }
+    Serial.println("[CLICK] 4 Hz square via dac_oneshot on GPIO26");
     return true;
 }
 

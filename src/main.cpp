@@ -857,6 +857,11 @@ static void tone_btn_cb(lv_event_t* e) {
     ap_test_tone(1500);
 }
 
+static void click_btn_cb(lv_event_t* e) {
+    (void)e;
+    ap_test_click(2000);
+}
+
 static void save_btn_cb(lv_event_t* e) {
     (void)e;
     apply_and_connect();
@@ -881,26 +886,38 @@ static void build_settings(void) {
 
     // footer buttons: no scrolling needed to reach the two actions that matter
     lv_obj_t* tone = lv_btn_create(s_settings);
-    lv_obj_set_size(tone, (SCR_W - 12) / 2, 30);
+    lv_obj_set_size(tone, (SCR_W - 20) / 3, 30);
     lv_obj_align(tone, LV_ALIGN_BOTTOM_LEFT, 4, -2);
     lv_obj_set_style_bg_color(tone, lv_color_hex(0x1A1A22), LV_PART_MAIN);
     lv_obj_set_style_border_color(tone, lv_color_hex(0x00E5FF), LV_PART_MAIN);
     lv_obj_set_style_border_width(tone, 1, LV_PART_MAIN);
     lv_obj_add_event_cb(tone, tone_btn_cb, LV_EVENT_CLICKED, NULL);
     lv_obj_t* tl = lv_label_create(tone);
-    lv_label_set_text(tl, LV_SYMBOL_VOLUME_MAX " Test tone");
+    lv_label_set_text(tl, LV_SYMBOL_VOLUME_MAX " Tone");
     lv_obj_set_style_text_font(tl, &lv_font_montserrat_12, LV_PART_MAIN);
     lv_obj_center(tl);
 
+    lv_obj_t* click = lv_btn_create(s_settings);
+    lv_obj_set_size(click, (SCR_W - 20) / 3, 30);
+    lv_obj_align(click, LV_ALIGN_BOTTOM_MID, 0, -2);
+    lv_obj_set_style_bg_color(click, lv_color_hex(0x1A1A22), LV_PART_MAIN);
+    lv_obj_set_style_border_color(click, lv_color_hex(0x00E5FF), LV_PART_MAIN);
+    lv_obj_set_style_border_width(click, 1, LV_PART_MAIN);
+    lv_obj_add_event_cb(click, click_btn_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t* cl = lv_label_create(click);
+    lv_label_set_text(cl, LV_SYMBOL_BELL " Click");
+    lv_obj_set_style_text_font(cl, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_center(cl);
+
     lv_obj_t* save = lv_btn_create(s_settings);
-    lv_obj_set_size(save, (SCR_W - 12) / 2, 30);
+    lv_obj_set_size(save, (SCR_W - 20) / 3, 30);
     lv_obj_align(save, LV_ALIGN_BOTTOM_RIGHT, -4, -2);
     lv_obj_set_style_bg_color(save, lv_color_hex(0x00323C), LV_PART_MAIN);
     lv_obj_set_style_border_color(save, lv_color_hex(0x00E5FF), LV_PART_MAIN);
     lv_obj_set_style_border_width(save, 1, LV_PART_MAIN);
     lv_obj_add_event_cb(save, save_btn_cb, LV_EVENT_CLICKED, NULL);
     lv_obj_t* sl2 = lv_label_create(save);
-    lv_label_set_text(sl2, LV_SYMBOL_SAVE " Save & Connect");
+    lv_label_set_text(sl2, LV_SYMBOL_SAVE " Save");
     lv_obj_set_style_text_font(sl2, &lv_font_montserrat_12, LV_PART_MAIN);
     lv_obj_center(sl2);
 
