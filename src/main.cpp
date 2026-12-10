@@ -781,9 +781,104 @@ static void open_scan_modal(void) {
 // ---- rows ---------------------------------------------------------------
 static volatile bool s_diag_busy = false;
 
+// Probe one URL the way the app does (same auth), print status + magic bytes
+static void diag_probe_url(const char* label, const char* url) {
+    HTTPClient http;
+    NetworkClient client;
+    http.setConnectTimeout(5000);
+    http.setTimeout(8000);
+
+    if (!http.begin(client, url)) {
+        Serial.printf("[DIAG] %-6s %s -> cannot parse URL\n", label, url);
+        return;
+    }
+    if (s_cfg.http_user[0]) http.setAuthorization(s_cfg.http_user, s_cfg.http_pass);
+
+    int code = http.GET();
+    int len  = http.getSize();
+    uint8_t head[48];
+    int got = 0;
+
+    if (code == HTTP_CODE_OK) {
+        NetworkClient* st = http.getStreamPtr();
+        uint32_t t0 = millis();
+        while (st && got < (int)sizeof(head) && millis() - t0 < 1500) {
+            int avail = st->available();
+            if (avail <= 0) {
+                if (!http.connected()) break;
+                delay(5);
+                continue;
+            }
+            int want = (avail < (int)sizeof(head) - got) ? avail : (int)sizeof(head) - got;
+            int n = st->read(head + got, want);
+            if (n <= 0) break;
+            got += n;
+        }
+    }
+    http.end();
+
+    Serial.printf("[DIAG] %-6s %s -> HTTP %d, %d bytes", label, url, code, len);
+    if (got) {
+        Serial.print(", head:");
+        for (int i = 0; i < got && i < 12; i++) Serial.printf(" %02X", head[i]);
+        // ASCII preview helps spot an HTML error page or a login form
+        Serial.print("  \"");
+        for (int i = 0; i < got && i < 12; i++) {
+            char ch = (char)head[i];
+            Serial.print((ch >= 32 && ch < 127) ? ch : '.');
+        }
+        Serial.print("\"");
+    }
+    Serial.println();
+
+    if (code == 401) Serial.println("[DIAG]       401 = .htpasswd credentials rejected (HTTP user/pass)");
+    if (code == 404) Serial.println("[DIAG]       404 = path wrong, or autoindex/directory listing disabled");
+}
+
+static void diag_http_paths(void) {
+    Serial.println("[DIAG] ---------- HTTP checks (same calls the app makes) ----------");
+
+    diag_probe_url("root", s_cfg.server);
+
+    // 8-entry scratch table: never disturb the browse list
+    rd_entry_t* tmp = (rd_entry_t*)calloc(8, sizeof(rd_entry_t));
+    if (!tmp) {
+        Serial.println("[DIAG] out of memory for the HTTP check");
+        return;
+    }
+
+    char url[NET_SERVER_LEN + 96];
+    const browse_mode_t modes[2] = { MODE_MUSIC, MODE_IMAGES };
+    const char* names[2] = { "music", "pics" };
+
+    for (int m = 0; m < 2; m++) {
+        make_mode_root(modes[m], s_cfg.server, url, sizeof(url));
+        int n = rd_list(url, s_cfg.http_user, s_cfg.http_pass, tmp, 8);
+
+        if (n < 0) {
+            Serial.printf("[DIAG] %-6s %s -> FAILED (%d)%s\n", names[m], url, n,
+                          (n == -1) ? " no connection" : "");
+        } else {
+            Serial.printf("[DIAG] %-6s %s -> %d entries\n", names[m], url, n);
+        }
+
+        // probe the first matching file, if any
+        for (int i = 0; i < n; i++) {
+            bool media = (m == 0) ? rd_is_audio(tmp[i].name) : rd_is_image(tmp[i].name);
+            if (tmp[i].is_dir || !media) continue;
+            diag_probe_url("file", tmp[i].url);
+            break;
+        }
+    }
+
+    free(tmp);
+    Serial.println("[DIAG] ---------------------------------------------------------");
+}
+
 static void diag_task(void* arg) {
     (void)arg;
     net_diag_report(s_cfg.server);
+    diag_http_paths();
     s_diag_busy = false;
     vTaskDelete(nullptr);
 }

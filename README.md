@@ -131,8 +131,30 @@ Runs a full report on core 0 and prints it to the serial console (tap it, then r
 [DIAG] ------------------------------------------------
 ```
 
-This distinguishes the three cases that look identical from the outside: wrong LAN,
-server down on the right LAN, and HTTP-level failures (auth/404) on a reachable host.
+It then repeats the **exact HTTP calls the app makes** — server root, the `music/` and `pics/`
+listings (with `.htpasswd` credentials), and one file from each — printing status, size and the
+first bytes:
+
+```
+[DIAG] ---------- HTTP checks (same calls the app makes) ----------
+[DIAG] root   http://192.168.86.24:8000/ -> HTTP 200, 812 bytes, head: 3C 21 44 4F ...  "<!DO"
+[DIAG] music  http://192.168.86.24:8000/music/ -> 6 entries
+[DIAG] file   http://192.168.86.24:8000/music/track.mp3 -> HTTP 200, 4231234 bytes, head: 49 44 33 03 ...
+[DIAG] pics   http://192.168.86.24:8000/pics/ -> 12 entries
+[DIAG] file   http://192.168.86.24:8000/pics/beach.jpg -> HTTP 200, 41230 bytes, head: FF D8 FF E0 ...
+[DIAG] ---------------------------------------------------------
+```
+
+| Observation | Meaning |
+| :--- | :--- |
+| `HTTP 401` | `.htpasswd` credentials wrong |
+| `HTTP 404` | wrong path, or the server has no directory listing (`autoindex`/`Options +Indexes`) |
+| `HTTP 200` but `0 entries` | the page is not a parseable listing (an index.html, or a JSON listing) |
+| `head: 49 44 33` on an mp3 | valid ID3/MP3, decoder path is next |
+| `head: FF D8 FF` on a photo | valid JPEG |
+
+This distinguishes the cases that look identical from the outside: wrong LAN, server down on the
+right LAN, and HTTP-level failures on a reachable host.
 
 ### The server URL is tied to the LAN it was typed on
 
