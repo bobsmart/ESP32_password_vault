@@ -335,7 +335,7 @@ static void net_start(int kind, const char* url) {
     s_job_done = false;
     s_job_busy = true;
 
-    if (xTaskCreatePinnedToCore(net_job_task, "netjob", 8192, nullptr, 1, nullptr, 0) != pdPASS) {
+    if (xTaskCreatePinnedToCore(net_job_task, "netjob", 12288, nullptr, 1, nullptr, 0) != pdPASS) {
         Serial.println("[JOB] task create failed");
         s_job_busy = false;
         s_job_done = true;
@@ -927,12 +927,16 @@ static void diag_http_paths(void) {
     Serial.println("[DIAG] ---------------------------------------------------------");
 }
 
-static void diag_task(void* arg) {
-    (void)arg;
+static volatile bool s_diag_pending = false;
+
+// Runs on the loop task: 16 KB of stack (see ARDUINO_LOOP_STACK_SIZE). Two earlier
+// attempts used a dedicated task with 4 KB and 10 KB and the HTTPClient frames
+// overflowed it (panic: InstrFetchProhibited, PC=0).
+static void diag_run(void) {
     net_diag_report(s_cfg.server);
     diag_http_paths();
-    s_diag_busy = false;
-    vTaskDelete(nullptr);
+    Serial.printf("[DIAG] loop-task stack headroom: %u bytes\n",
+                  (unsigned)(uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t)));
 }
 
 static volatile bool s_conn_busy = false;
@@ -1037,18 +1041,10 @@ static void settings_row_cb(lv_event_t* e) {
             settings_rebuild();
             break;
         }
-        case ROW_DIAG: {
-            if (!s_diag_busy) {
-                s_diag_busy = true;
-                if (xTaskCreatePinnedToCore(diag_task, "diag", 10240, nullptr, 1, nullptr, 0) != pdPASS) {
-                    Serial.println("[DIAG] task create failed");
-                    s_diag_busy = false;
-                } else {
-                    Serial.println("[DIAG] running net test, see the serial log");
-                }
-            }
+        case ROW_DIAG:
+            Serial.println("[DIAG] running net test, see the serial log");
+            s_diag_pending = true;
             break;
-        }
         default: break;
     }
 }
@@ -1395,6 +1391,11 @@ void setup() {
 
 void loop() {
     lv_timer_handler();
+
+    if (s_diag_pending) {
+        s_diag_pending = false;
+        diag_run();
+    }
 
     // the WiFi connect task finished
     if (s_conn_done) {

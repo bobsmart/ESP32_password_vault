@@ -369,6 +369,11 @@ the *caller* of the function that actually overflowed. `platformio.ini` sets:
 Large objects (`HTTPClient`, `WiFiClient`) are `static` in the helpers that use them rather than
 locals, to keep frames small.
 
+Task stacks that touch HTTP: the `netjob` worker (12 KB), the diag path (runs on the 16 KB loop
+task rather than its own small task), and the audio task (10 KB). Two attempts to run the Net
+test on a dedicated 4 KB / 10 KB task both overflowed and panicked with `PC=0`, so anything that
+parses a listing runs on a known-good stack.
+
 ## Memory budget (read this before adding buffers)
 
 The CYD has **no PSRAM**, so static DRAM (`.dram0.data` + `.dram0.bss`) is the binding constraint —
