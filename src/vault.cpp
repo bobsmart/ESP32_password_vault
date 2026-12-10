@@ -1,0 +1,524 @@
+#include "vault.h"
+#include "pin_config.h"
+
+#include <Arduino.h>
+#include <SD.h>
+#include <SPI.h>
+#include <esp_random.h>
+
+#include <mbedtls/aes.h>
+#include <mbedtls/md.h>
+#include <mbedtls/pkcs5.h>
+
+#include <string.h>
+#include <stdio.h>
+
+// -----------------------------------------------------------------------------
+// Layout constants
+// -----------------------------------------------------------------------------
+static const char     VAULT_MAGIC[8]  = { 'C','Y','D','P','W','M','0','1' };
+#define OFF_ITER     8
+#define OFF_SALT     12
+#define OFF_IV       28
+#define OFF_HMAC     44
+#define OFF_DATA     76
+#define SALT_LEN     16
+#define IV_LEN       16
+#define HMAC_LEN     32
+#define KEY_LEN      32
+#define BLOCK        16
+#define PBKDF2_ITERS 12000        // ~1 s on a 240 MHz ESP32; raise if you like
+
+// -----------------------------------------------------------------------------
+// State
+// -----------------------------------------------------------------------------
+static bool          s_sd_ok      = false;
+static bool          s_unlocked   = false;
+static uint8_t       s_iv[IV_LEN];
+static uint8_t       s_salt[SALT_LEN];
+static uint32_t      s_iters      = PBKDF2_ITERS;
+static uint8_t       s_enc_key[KEY_LEN];
+static uint8_t       s_mac_key[KEY_LEN];
+static vault_entry_t* s_entries    = nullptr;   // calloc'd: 16 KB would sit in .bss
+static int           s_count      = 0;
+
+static vault_entry_t* entries(void) {
+    if (!s_entries) {
+        s_entries = (vault_entry_t*)calloc(VAULT_MAX_ENTRIES, sizeof(vault_entry_t));
+        if (!s_entries) Serial.println("[VAULT] out of memory for the entry table");
+    }
+    return s_entries;
+}
+
+static uint32_t rd_u32(const uint8_t* p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void wr_u32(uint8_t* p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFF);
+    p[1] = (uint8_t)((v >> 8) & 0xFF);
+    p[2] = (uint8_t)((v >> 16) & 0xFF);
+    p[3] = (uint8_t)((v >> 24) & 0xFF);
+}
+
+// Overwrite secrets in a way the optimiser may not elide
+static void wipe(void* p, size_t n) {
+    volatile uint8_t* v = (volatile uint8_t*)p;
+    while (n--) *v++ = 0;
+}
+
+// -----------------------------------------------------------------------------
+// Crypto helpers
+// -----------------------------------------------------------------------------
+static bool derive_keys(const char* master, const uint8_t* salt, uint32_t iters) {
+    if (!master) return false;
+
+    // mbedTLS 3.x: PBKDF2 via the md *type* (the older context-based call was
+    // removed). 64 bytes out: 32 for AES-256, 32 for the HMAC key.
+    uint8_t out[KEY_LEN * 2];
+    int rc = mbedtls_pkcs5_pbkdf2_hmac_ext(MBEDTLS_MD_SHA256,
+                                          (const unsigned char*)master, strlen(master),
+                                          salt, SALT_LEN,
+                                          (unsigned int)iters,
+                                          sizeof(out), out);
+    if (rc != 0) {
+        wipe(out, sizeof(out));
+        return false;
+    }
+
+    memcpy(s_enc_key, out, KEY_LEN);
+    memcpy(s_mac_key, out + KEY_LEN, KEY_LEN);
+    wipe(out, sizeof(out));
+    return true;
+}
+
+static bool compute_hmac(const uint8_t* header, size_t header_len,
+                         const uint8_t* ct, size_t ct_len, uint8_t* out) {
+    mbedtls_md_context_t md;
+    mbedtls_md_init(&md);
+
+    const mbedtls_md_info_t* info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+    if (!info || mbedtls_md_setup(&md, info, 1) != 0) {
+        mbedtls_md_free(&md);
+        return false;
+    }
+    mbedtls_md_hmac_starts(&md, s_mac_key, KEY_LEN);
+    mbedtls_md_hmac_update(&md, header, header_len);
+    mbedtls_md_hmac_update(&md, ct, ct_len);
+    mbedtls_md_hmac_finish(&md, out);
+    mbedtls_md_free(&md);
+    return true;
+}
+
+static bool aes_cbc(bool encrypt, uint8_t* iv, uint8_t* data, size_t len) {
+    mbedtls_aes_context aes;
+    mbedtls_aes_init(&aes);
+
+    int rc;
+    if (encrypt) {
+        rc = mbedtls_aes_setkey_enc(&aes, s_enc_key, 256);
+        if (rc == 0) rc = mbedtls_aes_crypt_cbc(&aes, MBEDTLS_AES_ENCRYPT, len, iv, data, data);
+    } else {
+        rc = mbedtls_aes_setkey_dec(&aes, s_enc_key, 256);
+        if (rc == 0) rc = mbedtls_aes_crypt_cbc(&aes, MBEDTLS_AES_DECRYPT, len, iv, data, data);
+    }
+
+    mbedtls_aes_free(&aes);
+    return rc == 0;
+}
+
+// -----------------------------------------------------------------------------
+// Plaintext serialisation
+// -----------------------------------------------------------------------------
+// Tabs and newlines would break the line format, so they are replaced
+static void sanitise(char* s) {
+    for (; *s; s++) {
+        if (*s == '\t' || *s == '\n' || *s == '\r') *s = ' ';
+    }
+}
+
+static size_t serialise(uint8_t** out) {
+    vault_entry_t* table = entries();
+    if (!table) return 0;
+    size_t cap = (size_t)s_count * (VAULT_NAME_LEN + VAULT_USER_LEN + VAULT_PASS_LEN + VAULT_NOTE_LEN + 8) + 16;
+    uint8_t* buf = (uint8_t*)malloc(cap);
+    if (!buf) return 0;
+
+    size_t off = 0;
+    for (int i = 0; i < s_count; i++) {
+        int n = snprintf((char*)buf + off, cap - off, "%s\t%s\t%s\t%s\n",
+                         table[i].name, table[i].user,
+                         table[i].pass, table[i].note);
+        if (n < 0 || (size_t)n >= cap - off) break;
+        off += (size_t)n;
+    }
+
+    *out = buf;
+    return off;
+}
+
+static void copy_field(char* dst, size_t cap, const char* src, size_t len) {
+    if (len >= cap) len = cap - 1;
+    memcpy(dst, src, len);
+    dst[len] = '\0';
+}
+
+static int deserialise(const uint8_t* buf, size_t len) {
+    vault_entry_t* table = entries();
+    if (!table) return 0;
+    s_count = 0;
+    size_t pos = 0;
+
+    while (pos < len && s_count < VAULT_MAX_ENTRIES) {
+        const char* line = (const char*)buf + pos;
+        const char* nl = (const char*)memchr(line, '\n', len - pos);
+        size_t line_len = nl ? (size_t)(nl - line) : (len - pos);
+        pos += line_len + (nl ? 1 : 0);
+
+        if (line_len == 0) continue;
+
+        // name \t user \t pass \t note
+        const char* end = line + line_len;
+        const char* t1 = (const char*)memchr(line, '\t', line_len);
+        if (!t1) continue;
+        const char* t2 = (const char*)memchr(t1 + 1, '\t', (size_t)(end - (t1 + 1)));
+        if (!t2) continue;
+        const char* t3 = (const char*)memchr(t2 + 1, '\t', (size_t)(end - (t2 + 1)));
+        if (!t3) continue;
+
+        vault_entry_t* e = &table[s_count];
+        memset(e, 0, sizeof(*e));
+        copy_field(e->name, sizeof(e->name), line,   (size_t)(t1 - line));
+        copy_field(e->user, sizeof(e->user), t1 + 1, (size_t)(t2 - (t1 + 1)));
+        copy_field(e->pass, sizeof(e->pass), t2 + 1, (size_t)(t3 - (t2 + 1)));
+        copy_field(e->note, sizeof(e->note), t3 + 1, (size_t)(end - (t3 + 1)));
+
+        if (e->name[0]) s_count++;
+    }
+    return s_count;
+}
+
+// -----------------------------------------------------------------------------
+// Storage
+// -----------------------------------------------------------------------------
+bool vault_storage_begin(void) {
+    if (s_sd_ok) return true;
+
+    SPI.begin(SD_PIN_SCLK, SD_PIN_MISO, SD_PIN_MOSI, SD_PIN_CS);
+
+    // Some CYD cards need a lower clock; try fast, then slow
+    if (!SD.begin(SD_PIN_CS, SPI, 25000000)) {
+        Serial.println("[SD] retry at 10 MHz");
+        if (!SD.begin(SD_PIN_CS, SPI, 10000000)) {
+            Serial.println("[SD] mount failed - is a card inserted?");
+            return false;
+        }
+    }
+
+    s_sd_ok = true;
+    Serial.printf("[SD] mounted, %llu MB, type %d\n",
+                  (unsigned long long)(SD.cardSize() / (1024ULL * 1024ULL)), (int)SD.cardType());
+
+    if (!SD.exists(VAULT_DIR)) {
+        if (SD.mkdir(VAULT_DIR)) Serial.printf("[SD] created %s\n", VAULT_DIR);
+        else Serial.printf("[SD] could not create %s\n", VAULT_DIR);
+    }
+    return true;
+}
+
+bool vault_storage_ok(void) {
+    return s_sd_ok;
+}
+
+bool vault_exists(void) {
+    return s_sd_ok && SD.exists(VAULT_FILE);
+}
+
+uint32_t vault_iterations(void) {
+    return s_iters;
+}
+
+bool vault_is_unlocked(void) {
+    return s_unlocked;
+}
+
+int vault_count(void) {
+    return s_unlocked ? s_count : 0;
+}
+
+const vault_entry_t* vault_get(int idx) {
+    if (!s_unlocked || idx < 0 || idx >= s_count) return NULL;
+    vault_entry_t* e = entries();
+    return e ? &e[idx] : NULL;
+}
+
+void vault_lock(void) {
+    wipe(s_enc_key, sizeof(s_enc_key));
+    wipe(s_mac_key, sizeof(s_mac_key));
+    if (s_entries) wipe(s_entries, VAULT_MAX_ENTRIES * sizeof(vault_entry_t));
+    s_count = 0;
+    s_unlocked = false;
+    Serial.println("[VAULT] locked");
+}
+
+// -----------------------------------------------------------------------------
+// Save
+// -----------------------------------------------------------------------------
+bool vault_save(void) {
+    if (!s_unlocked || !s_sd_ok) return false;
+
+    uint8_t* plain = NULL;
+    size_t   plen  = serialise(&plain);
+    if (!plain) return false;
+
+    // PKCS#7: always pad to a full block
+    size_t padded = ((plen / BLOCK) + 1) * BLOCK;
+    uint8_t pad = (uint8_t)(padded - plen);
+    uint8_t* ct = (uint8_t*)malloc(padded);
+    if (!ct) {
+        wipe(plain, plen);
+        free(plain);
+        return false;
+    }
+
+    memset(ct, pad, padded);
+    memcpy(ct, plain, plen);
+    wipe(plain, plen);
+    free(plain);
+
+    esp_fill_random(s_iv, IV_LEN);
+
+    uint8_t iv_work[IV_LEN];
+    memcpy(iv_work, s_iv, IV_LEN);
+    if (!aes_cbc(true, iv_work, ct, padded)) {
+        free(ct);
+        Serial.println("[VAULT] encrypt failed");
+        return false;
+    }
+
+    // header (magic..iv) is authenticated together with the ciphertext
+    uint8_t header[OFF_HMAC];
+    memcpy(header, VAULT_MAGIC, 8);
+    wr_u32(header + OFF_ITER, s_iters);
+    memcpy(header + OFF_SALT, s_salt, SALT_LEN);
+    memcpy(header + OFF_IV, s_iv, IV_LEN);
+
+    uint8_t mac[HMAC_LEN];
+    if (!compute_hmac(header, sizeof(header), ct, padded, mac)) {
+        free(ct);
+        return false;
+    }
+
+    File f = SD.open(VAULT_FILE, FILE_WRITE);
+    if (!f) {
+        free(ct);
+        Serial.println("[VAULT] cannot open file for write");
+        return false;
+    }
+
+    bool ok = f.write(header, sizeof(header)) == sizeof(header);
+    ok = ok && f.write(mac, HMAC_LEN) == HMAC_LEN;
+    ok = ok && f.write(ct, padded) == padded;
+    f.close();
+    free(ct);
+
+    Serial.printf("[VAULT] saved %d entries (%u bytes ciphertext)\n", s_count, (unsigned)padded);
+    return ok;
+}
+
+// -----------------------------------------------------------------------------
+// Create / unlock
+// -----------------------------------------------------------------------------
+bool vault_create(const char* master) {
+    if (!s_sd_ok) return false;
+    if (!master || strlen(master) < VAULT_MASTER_MIN) return false;
+    if (vault_exists()) return false;
+
+    esp_fill_random(s_salt, SALT_LEN);
+    s_iters = PBKDF2_ITERS;
+
+    if (!derive_keys(master, s_salt, s_iters)) return false;
+
+    s_unlocked = true;
+    s_count = 0;
+    vault_entry_t* table = entries();
+    if (table) wipe(table, VAULT_MAX_ENTRIES * sizeof(vault_entry_t));
+
+    Serial.println("[VAULT] created");
+    return vault_save();
+}
+
+bool vault_unlock(const char* master) {
+    if (!s_sd_ok || !master) return false;
+
+    File f = SD.open(VAULT_FILE, FILE_READ);
+    if (!f) {
+        Serial.println("[VAULT] no vault file");
+        return false;
+    }
+
+    size_t size = f.size();
+    if (size < OFF_DATA + BLOCK) {
+        f.close();
+        Serial.printf("[VAULT] file too short (%u)\n", (unsigned)size);
+        return false;
+    }
+
+    uint8_t* buf = (uint8_t*)malloc(size);
+    if (!buf) {
+        f.close();
+        return false;
+    }
+    if (f.read(buf, size) != size) {
+        f.close();
+        free(buf);
+        Serial.println("[VAULT] short read");
+        return false;
+    }
+    f.close();
+
+    if (memcmp(buf, VAULT_MAGIC, 8) != 0) {
+        free(buf);
+        Serial.println("[VAULT] bad magic");
+        return false;
+    }
+
+    s_iters = rd_u32(buf + OFF_ITER);
+    memcpy(s_salt, buf + OFF_SALT, SALT_LEN);
+    memcpy(s_iv,  buf + OFF_IV,   IV_LEN);
+
+    size_t ct_len = size - OFF_DATA;
+    if (ct_len % BLOCK != 0) {
+        free(buf);
+        Serial.println("[VAULT] ciphertext not block aligned");
+        return false;
+    }
+
+    if (!derive_keys(master, s_salt, s_iters)) {
+        free(buf);
+        return false;
+    }
+
+    uint8_t mac[HMAC_LEN];
+    uint8_t expect[HMAC_LEN];
+    memcpy(expect, buf + OFF_HMAC, HMAC_LEN);
+    if (!compute_hmac(buf, OFF_HMAC, buf + OFF_DATA, ct_len, mac)) {
+        free(buf);
+        return false;
+    }
+
+    if (memcmp(mac, expect, HMAC_LEN) != 0) {
+        // wrong password or tampered file: same answer, no oracle
+        free(buf);
+        wipe(s_enc_key, sizeof(s_enc_key));
+        wipe(s_mac_key, sizeof(s_mac_key));
+        Serial.println("[VAULT] authentication failed (wrong master password?)");
+        return false;
+    }
+
+    uint8_t iv_work[IV_LEN];
+    memcpy(iv_work, s_iv, IV_LEN);
+    if (!aes_cbc(false, iv_work, buf + OFF_DATA, ct_len)) {
+        free(buf);
+        Serial.println("[VAULT] decrypt failed");
+        return false;
+    }
+
+    // strip PKCS#7 padding
+    uint8_t pad = buf[size - 1];
+    if (pad == 0 || pad > BLOCK || pad > ct_len) {
+        free(buf);
+        Serial.println("[VAULT] bad padding");
+        return false;
+    }
+    size_t plen = ct_len - pad;
+
+    s_unlocked = true;
+    deserialise(buf + OFF_DATA, plen);
+    wipe(buf, size);
+    free(buf);
+
+    Serial.printf("[VAULT] unlocked, %d entries\n", s_count);
+    return true;
+}
+
+bool vault_change_master(const char* new_master) {
+    if (!s_unlocked) return false;
+    if (!new_master || strlen(new_master) < VAULT_MASTER_MIN) return false;
+
+    esp_fill_random(s_salt, SALT_LEN);      // new salt -> new keys
+    if (!derive_keys(new_master, s_salt, s_iters)) return false;
+
+    return vault_save();
+}
+
+// -----------------------------------------------------------------------------
+// Mutations
+// -----------------------------------------------------------------------------
+int vault_add(const char* name, const char* user, const char* pass, const char* note) {
+    if (!s_unlocked || s_count >= VAULT_MAX_ENTRIES) return -1;
+    if (!name || !name[0]) return -1;
+
+    vault_entry_t* table = entries();
+    if (!table) return -1;
+    vault_entry_t* e = &table[s_count];
+    memset(e, 0, sizeof(*e));
+
+    strncpy(e->name, name, sizeof(e->name) - 1);
+    strncpy(e->user, user ? user : "", sizeof(e->user) - 1);
+    strncpy(e->pass, pass ? pass : "", sizeof(e->pass) - 1);
+    strncpy(e->note, note ? note : "", sizeof(e->note) - 1);
+
+    sanitise(e->name);
+    sanitise(e->user);
+    sanitise(e->pass);
+    sanitise(e->note);
+
+    s_count++;
+    if (!vault_save()) {
+        s_count--;
+        wipe(e, sizeof(*e));
+        return -1;
+    }
+    return s_count - 1;
+}
+
+bool vault_update(int idx, const vault_entry_t* e) {
+    if (!s_unlocked || !e || idx < 0 || idx >= s_count) return false;
+
+    vault_entry_t tmp = *e;
+    sanitise(tmp.name);
+    sanitise(tmp.user);
+    sanitise(tmp.pass);
+    sanitise(tmp.note);
+    if (!tmp.name[0]) return false;
+
+    vault_entry_t* table = entries();
+    if (!table) return false;
+    vault_entry_t old = table[idx];
+    table[idx] = tmp;
+
+    if (!vault_save()) {
+        table[idx] = old;
+        return false;
+    }
+    return true;
+}
+
+bool vault_remove(int idx) {
+    if (!s_unlocked || idx < 0 || idx >= s_count) return false;
+
+    vault_entry_t* table = entries();
+    if (!table) return false;
+    wipe(&table[idx], sizeof(table[idx]));
+    for (int i = idx; i < s_count - 1; i++) table[i] = table[i + 1];
+    wipe(&table[s_count - 1], sizeof(table[0]));
+
+    int old_count = s_count;
+    s_count--;
+    if (!vault_save()) {
+        s_count = old_count;
+        return false;
+    }
+    return true;
+}

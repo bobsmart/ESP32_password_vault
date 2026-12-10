@@ -14,7 +14,7 @@
    (CYD has NO PSRAM — keep this small)
  *=========================*/
 #define LV_MEM_CUSTOM 0
-#define LV_MEM_SIZE (32U * 1024U)
+#define LV_MEM_SIZE (44U * 1024U)
 #define LV_MEM_ATTR
 
 /*====================

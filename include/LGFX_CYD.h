@@ -1,8 +1,6 @@
 #pragma once
 
 #define LGFX_USE_V1
-#include <FS.h>          // must precede LovyanGFX for its filesystem templates
-#include <HTTPClient.h>  // must precede LovyanGFX to enable drawJpgUrl()/drawPngUrl()
 #include <LovyanGFX.hpp>
 #include "pin_config.h"
 
