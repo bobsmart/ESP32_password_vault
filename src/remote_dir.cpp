@@ -139,31 +139,60 @@ int rd_list(const char* url, const char* user, const char* pass,
     Serial.printf("[HTTP] listing %s (%u bytes)\n", url, (unsigned)body.length());
 
     int count = 0;
-    int from = 0;
+    const char* scan = body.c_str();
 
     while (count < max_entries) {
-        int p = body.indexOf("<a href=\"", from);
-        if (p < 0) break;
-        p += 9;
+        // locate the next <a ...> tag, case-insensitively
+        const char* atag = nullptr;
+        for (const char* t = scan; *t; t++) {
+            if (t[0] == '<' && (t[1] == 'a' || t[1] == 'A')) {
+                char c2 = t[2];
+                if (c2 == ' ' || c2 == '\t' || c2 == '\n' || c2 == '\r' || c2 == '>') {
+                    atag = t;
+                    break;
+                }
+            }
+        }
+        if (!atag) break;
 
-        int q = body.indexOf('"', p);
-        if (q < 0) break;
+        const char* tag_end = atag;
+        while (*tag_end && *tag_end != '>') tag_end++;
+
+        // href= somewhere inside the tag (nginx/apache/python all differ in spacing)
+        const char* h = nullptr;
+        for (const char* t = atag; t + 4 <= tag_end; t++) {
+            if (strncasecmp(t, "href", 4) == 0) { h = t + 4; break; }
+        }
+        if (!h) { scan = atag + 2; continue; }
+
+        while (h < tag_end && (*h == ' ' || *h == '\t' || *h == '\n' || *h == '\r' || *h == '=')) h++;
+
+        char quote = 0;
+        if (*h == '"' || *h == '\'') { quote = *h; h++; }
 
         char href[RD_URL_LEN];
-        int hlen = q - p;
-        if (hlen <= 0 || (size_t)hlen >= sizeof(href)) { from = q + 1; continue; }
-        body.substring(p, q).toCharArray(href, sizeof(href));
+        size_t hn = 0;
+        while (*h && hn + 1 < sizeof(href)) {
+            if (quote) {
+                if (*h == quote) break;
+            } else if (*h == '>' || *h == ' ' || *h == '\t' || *h == '\n' || *h == '\r') {
+                break;
+            }
+            href[hn++] = *h++;
+        }
+        href[hn] = '\0';
 
-        // End of row for the size column
-        int row_end = body.indexOf('\n', q);
-        if (row_end < 0) row_end = body.length();
+        // row text after the tag carries the date/size columns
         char row[RD_NAME_LEN + 24];
-        int rlen = row_end - q;
-        if (rlen > (int)sizeof(row) - 1) rlen = sizeof(row) - 1;
-        body.substring(q, q + rlen).toCharArray(row, sizeof(row));
-        row[sizeof(row) - 1] = '\0';
+        const char* rstart = (*tag_end == '>') ? tag_end + 1 : tag_end;
+        const char* rend = rstart;
+        while (*rend && *rend != '\n' && *rend != '\r') rend++;
+        size_t rl = (size_t)(rend - rstart);
+        if (rl > sizeof(row) - 1) rl = sizeof(row) - 1;
+        memcpy(row, rstart, rl);
+        row[rl] = '\0';
 
-        from = q + 1;
+        scan = (*h) ? h + 1 : h;
 
         if (href[0] == '\0') continue;
         if (strncmp(href, "..", 2) == 0) {
@@ -207,5 +236,21 @@ int rd_list(const char* url, const char* user, const char* pass,
     }
 
     Serial.printf("[HTTP] %d entries\n", count);
+
+    if (count == 0) {
+        // Nothing matched: print the server's actual payload so the listing format
+        // (index.html, JSON, unusual HTML) is visible instead of silently "empty".
+        const char* b = body.c_str();
+        size_t n = strlen(b);
+        char preview[181];
+        size_t take = (n < 180) ? n : 180;
+        for (size_t i = 0; i < take; i++) {
+            char ch = b[i];
+            preview[i] = (ch == '\n' || ch == '\r' || ch == '\t') ? ' ' : ch;
+        }
+        preview[take] = '\0';
+        Serial.printf("[HTTP] no links parsed in %s\n[HTTP]   body: %s\n", url, preview);
+    }
+
     return count;
 }

@@ -149,7 +149,7 @@ first bytes:
 | :--- | :--- |
 | `HTTP 401` | `.htpasswd` credentials wrong |
 | `HTTP 404` | wrong path, or the server has no directory listing (`autoindex`/`Options +Indexes`) |
-| `HTTP 200` but `0 entries` | the page is not a parseable listing (an index.html, or a JSON listing) |
+| `HTTP 200` but `0 entries` | the page is not a parseable listing — the console then prints the first 180 bytes of the payload |
 | `head: 49 44 33` on an mp3 | valid ID3/MP3, decoder path is next |
 | `head: FF D8 FF` on a photo | valid JPEG |
 
@@ -308,6 +308,24 @@ Nothing network-related runs in the LVGL/`loop()` task:
 A blocking `HTTPClient::GET()` inside `loop()` starves the idle task for longer than the 5 s task
 watchdog, so the board panics and reboots — the symptom is a blank screen followed by the home
 menu. Requests are therefore dispatched to `netjob`; `loop()` only copies the result in and renders.
+
+## Directory listing parsing
+
+`rd_list()` scans for `<a>` tags and reads the `href` attribute case-insensitively, accepting
+double quotes, single quotes or unquoted values, and any spacing — nginx (`autoindex on`),
+Apache (`Options +Indexes`) and `python3 -m http.server` all work. Some servers send:
+`<a href='x.mp3'>`, `<A HREF="x.mp3">`, or `<a href=x.mp3>`; all are handled.
+
+If nothing parses, the console prints what actually arrived, so the format is visible instead of
+the folder looking empty:
+
+```
+[HTTP] 0 entries
+[HTTP] no links parsed in http://host:8000/music/
+[HTTP]   body: <!DOCTYPE html><html><head><title>Index of /music</title>...
+```
+
+A JSON listing or an `index.html` page shows up immediately that way.
 
 ## Stack budget
 
