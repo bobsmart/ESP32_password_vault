@@ -4,6 +4,7 @@
 #include <Arduino.h>
 #include "audio_source_http.h"
 #include <AudioGeneratorMP3.h>
+#include <math.h>
 
 static AudioFileSourceHttpAuth*   s_src = nullptr;
 static char s_user[33] = {0};
@@ -17,6 +18,7 @@ static uint8_t s_vol = 60;
 static char s_url[192] = {0};
 static TaskHandle_t s_task = nullptr;
 static ap_event_cb_t s_cb = nullptr;
+static volatile bool s_tone_active = false;
 
 static void audio_task(void* arg) {
     (void)arg;
@@ -152,6 +154,60 @@ void ap_set_auth(const char* user, const char* pass) {
         strncpy(s_pass, pass ? pass : "", sizeof(s_pass) - 1);
     }
     Serial.printf("[AP] auth %s\n", s_user[0] ? "enabled" : "disabled");
+}
+
+// -----------------------------------------------------------------------------
+// Test tone: bypasses HTTP and the MP3 decoder entirely
+// -----------------------------------------------------------------------------
+static void tone_task(void* arg) {
+    uint32_t ms = (uint32_t)(uintptr_t)arg;
+
+    AudioOutputCydDac out;
+    out.setVolume(70);
+    out.SetRate(44100);
+    if (!out.begin()) {
+        Serial.println("[TONE] DAC open failed");
+        s_tone_active = false;
+        vTaskDelete(nullptr);
+        return;
+    }
+
+    const uint32_t rate  = 44100;
+    const uint32_t total = (rate * ms) / 1000;
+    int16_t frames[64];          // 32 stereo frames
+
+    for (uint32_t i = 0; i < total; i += 32) {
+        for (int k = 0; k < 32; k++) {
+            float t = (float)(i + (uint32_t)k) / (float)rate;
+            int16_t v = (int16_t)(sinf(6.2831853f * 1000.0f * t) * 14000.0f);
+            frames[k * 2]     = v;
+            frames[k * 2 + 1] = v;
+        }
+        out.ConsumeSamples(frames, 32);
+    }
+
+    out.stop();
+    s_tone_active = false;
+    Serial.printf("[TONE] %u ms written\n", (unsigned)ms);
+    vTaskDelete(nullptr);
+}
+
+bool ap_test_tone(uint32_t ms) {
+    if (s_busy || s_tone_active) {
+        Serial.println("[TONE] busy, stopped the stream first");
+        ap_stop();
+        delay(50);
+    }
+    if (s_tone_active) return false;
+
+    s_tone_active = true;
+    if (xTaskCreatePinnedToCore(tone_task, "tone", 4096, (void*)(uintptr_t)ms, 4, nullptr, 0) != pdPASS) {
+        Serial.println("[TONE] task create failed");
+        s_tone_active = false;
+        return false;
+    }
+    Serial.printf("[TONE] playing %u ms at 1 kHz, DAC channel 2\n", (unsigned)ms);
+    return true;
 }
 
 void ap_set_volume(uint8_t pct) {

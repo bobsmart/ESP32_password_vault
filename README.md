@@ -19,10 +19,14 @@ on a remote computer over HTTP, **streams MP3 audio** to the onboard speaker and
 
 The CYD has **no I2S DAC chip**. Sound comes from the ESP32's own DAC:
 
-* driven **through I2S in DAC mode**, and **channel 1 only** (`DAC_CHANNEL_MASK_CH1` = GPIO26)
-* **channel 0 is GPIO25 — the touch controller's SPI clock.** Enabling both channels
-  (which ESP8266Audio's `AudioOutputInternalDAC` does) breaks touch, so this project ships
-  its own `AudioOutputCydDac` (`include/audio_out_cyd.h`)
+* driven as a **continuous DAC on GPIO26** — in ESP-IDF 5.x the masks are 0-indexed:
+  `DAC_CHANNEL_MASK_CH0` = GPIO25, **`DAC_CHANNEL_MASK_CH1` = GPIO26**
+* **CH0/GPIO25 is the touch controller's SPI clock.** Driving it gives no sound and disturbs
+  touch, so this project ships its own `AudioOutputCydDac` (`include/audio_out_cyd.h`) that
+  enables CH1 only
+* clocked from **APLL**, falling back to PLL_D2. The default PLL_D2 clock only supports
+  **≥ 19.6 kHz** on ESP32, so a 16 kHz or 8 kHz MP3 fails to open the DAC and stays silent;
+  APLL covers 648 Hz and up
 * 8-bit mono, filtered above ~4 kHz: fine for speech/podcasts, admittedly lo-fi for music
 * **MP3 only** — the AAC decoder needs ~45 KB of working memory this board does not have
 
@@ -80,6 +84,27 @@ The firmware looks for **two fixed subdirectories** off the server URL — lower
 So with `Server = http://1.2.3.4:8000/` the device opens `…/music/` and `…/pics/` directly.
 Both roots are browsable (subdirectories included) and **Back stops at the root**, then returns home.
 If a root is missing or empty the firmware falls back to the server root, so other layouts still work.
+
+## Troubleshooting audio
+
+**Settings → Test tone** writes a 1 kHz sine straight to the DAC, bypassing HTTP and the MP3
+decoder. It isolates the hardware path from the streaming path:
+
+| Test tone | Meaning |
+| :--- | :--- |
+| audible | DAC, amp and speaker are fine — the problem is the stream or the decoder |
+| silent | hardware: no speaker on the JST connector, or the amp is not powered |
+
+The serial log walks the whole path:
+
+```
+[DAC] GPIO26 (CH1) open at 44100 Hz, clock APLL, vol 60%   <- output opened
+[DAC] decoder asked for 44100 Hz                           <- MP3 header parsed
+[DAC] first samples flowing (vol 60%)                      <- decoder is producing PCM
+[AP] stream finished                                       <- end of file reached
+```
+
+If `[AP] cannot open stream` appears instead, the HTTP fetch failed (`[AUDIO] HTTP 404/401`).
 
 ## Using it
 

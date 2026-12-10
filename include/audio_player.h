@@ -22,6 +22,9 @@ bool ap_is_busy(void);     // decoding / playing
 void ap_set_auth(const char* user, const char* pass);
 
 void ap_set_volume(uint8_t pct);
+
+// 1 kHz sine straight to the DAC - proves the output path without any decoding
+bool ap_test_tone(uint32_t ms);
 uint8_t ap_get_volume(void);
 
 void ap_set_event_cb(ap_event_cb_t cb);

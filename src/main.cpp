@@ -629,7 +629,8 @@ static lv_obj_t* s_settings_list = nullptr;
 static lv_obj_t* s_scan_modal = nullptr;
 
 typedef enum {
-    ROW_SSID = 0, ROW_PASS, ROW_SCAN, ROW_SERVER, ROW_HUSER, ROW_HPASS, ROW_SLIDE, ROW_SAVE
+    ROW_SSID = 0, ROW_PASS, ROW_SCAN, ROW_SERVER, ROW_HUSER, ROW_HPASS, ROW_SLIDE,
+    ROW_TONE, ROW_SAVE
 } settings_row_t;
 
 static void settings_rebuild(void);
@@ -801,6 +802,7 @@ static void settings_row_cb(lv_event_t* e) {
             settings_rebuild();
             break;
         }
+        case ROW_TONE:   ap_test_tone(1500); break;
         case ROW_SAVE:   apply_and_connect(); break;
         default: break;
     }
@@ -819,6 +821,7 @@ static void settings_rebuild(void) {
         { ROW_HUSER,  LV_SYMBOL_EDIT      },
         { ROW_HPASS,  LV_SYMBOL_KEYBOARD  },
         { ROW_SLIDE,  LV_SYMBOL_IMAGE     },
+        { ROW_TONE,   LV_SYMBOL_VOLUME_MAX  },
         { ROW_SAVE,   LV_SYMBOL_SAVE      },
     };
     const int row_count = sizeof(rows) / sizeof(rows[0]);
@@ -840,6 +843,7 @@ static void settings_rebuild(void) {
                 value = buf;
                 break;
             }
+            case ROW_TONE:   label = "Test tone";     value = "1 kHz"; break;
             case ROW_SAVE:   label = "Save & Connect"; value = ""; break;
             default: break;
         }

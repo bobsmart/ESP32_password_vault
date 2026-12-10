@@ -125,14 +125,21 @@ private:
         } else {
             uint32_t t0 = millis();
             while (st->available() == 0) {
-                if (!_http.connected() || millis() - t0 > 1200) return 0;
+                if (!_http.connected()) return 0;
+                if (millis() - t0 > 3000) {
+                    Serial.println("[AUDIO] read stalled 3 s, giving up");
+                    return 0;
+                }
                 delay(5);
             }
+            // never wait for 'len' bytes: return what has arrived
+            int avail = st->available();
+            if (avail > 0 && (uint32_t)avail < len) len = (uint32_t)avail;
         }
 
-        int got = st->readBytes((uint8_t*)data, len);
+        int got = st->read((uint8_t*)data, len);   // non-blocking, returns >= 1
         if (got > 0) _pos += (uint32_t)got;
-        return (uint32_t)got;
+        return (got > 0) ? (uint32_t)got : 0;
     }
 
     NetworkClient _client;

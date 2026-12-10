@@ -6,13 +6,13 @@
 //  The CYD has no I2S DAC chip: the speaker JST is driven by the ESP32's own
 //  8-bit DAC on GPIO26 (DAC channel 1) through the onboard SC8002B amp.
 //
-//  Two rules matter on this board:
-//    * enable ONLY DAC channel 1 — channel 0 is GPIO25, which is the touch
-//      controller's SPI clock here, so enabling both breaks touch
-//    * ESP8266Audio's own AudioOutputInternalDAC enables both, hence this class
+//  Channel mapping in ESP-IDF 5.x — the mask names are 0-indexed:
+//      DAC_CHANNEL_MASK_CH0 = BIT(0) = GPIO25   <-- CYD TOUCH SPI CLOCK, never use
+//      DAC_CHANNEL_MASK_CH1 = BIT(1) = GPIO26   <-- CYD speaker amp (SC8002B)
+//  Driving CH0 hits the touch bus and produces no sound, so only CH1 is allowed.
 //
-//  Verified against the documented CYD finding: drive it as
-//  DAC_CHANNEL_MASK_CH1 + 8-bit unsigned samples centred on 128.
+//  ESP8266Audio's own AudioOutputInternalDAC enables both channels, hence this
+//  class: 8-bit unsigned samples centred on 128, DAC channel 2 only.
 // =============================================================================
 
 #pragma once
@@ -28,15 +28,25 @@ public:
         if (_handle) return true;
 
         dac_continuous_config_t cfg = {};
-        cfg.chan_mask = DAC_CHANNEL_MASK_CH1;   // GPIO26 only
+        cfg.chan_mask = DAC_CHANNEL_MASK_CH1;           // BIT(1) = GPIO26 = speaker amp
         cfg.desc_num  = 6;
         cfg.buf_size  = 1024;
         cfg.freq_hz   = (uint32_t)(hertz > 0 ? hertz : 44100);
         cfg.offset    = 0;
+        // APLL first: PLL_D2 (the default) only supports >= 19.6 kHz on ESP32,
+        // so a 22.05/16/8 kHz MP3 would fail to open the DAC and stay silent.
+        cfg.clk_src = DAC_DIGI_CLK_SRC_APLL;
 
         esp_err_t err = dac_continuous_new_channels(&cfg, &_handle);
         if (err != ESP_OK) {
-            Serial.printf("[DAC] open failed: %s\n", esp_err_to_name(err));
+            Serial.printf("[DAC] APLL open failed (%s), retrying with PLL_D2\n",
+                          esp_err_to_name(err));
+            cfg.clk_src = DAC_DIGI_CLK_SRC_DEFAULT;
+            err = dac_continuous_new_channels(&cfg, &_handle);
+        }
+        if (err != ESP_OK) {
+            Serial.printf("[DAC] open failed at %u Hz: %s\n",
+                          (unsigned)cfg.freq_hz, esp_err_to_name(err));
             _handle = nullptr;
             return false;
         }
@@ -50,12 +60,16 @@ public:
         }
 
         _fill = 0;
-        Serial.printf("[DAC] DAC channel 1 (GPIO26) at %u Hz\n",
-                      (unsigned)(cfg.freq_hz));
+        _samples = 0;
+        Serial.printf("[DAC] GPIO26 (CH1) open at %u Hz, clock %s, vol %u%%\n",
+                      (unsigned)cfg.freq_hz,
+                      (cfg.clk_src == DAC_DIGI_CLK_SRC_APLL) ? "APLL" : "PLL_D2",
+                      (unsigned)_vol);
         return true;
     }
 
     bool SetRate(int hz) override {
+        if (hz != hertz) Serial.printf("[DAC] decoder asked for %d Hz\n", hz);
         hertz = hz;
         // Rate changes require a reopen; the MP3 decoder sets this before begin()
         if (_handle) {
@@ -90,6 +104,12 @@ public:
                 if (!flushBuffer()) return i;
             }
         }
+
+        // first decoded samples prove the decoder is actually producing audio
+        if (_samples == 0 && count) {
+            Serial.printf("[DAC] first samples flowing (vol %u%%)\n", (unsigned)_vol);
+        }
+        _samples += count;
         return count;
     }
 
@@ -116,7 +136,7 @@ private:
     bool flushBuffer() {
         if (!_handle || _fill == 0) return true;
         size_t written = 0;
-        esp_err_t err = dac_continuous_write(_handle, _buf, _fill, &written, 100);
+        esp_err_t err = dac_continuous_write(_handle, _buf, _fill, &written, 200);
         _fill = 0;
         if (err != ESP_OK) {
             Serial.printf("[DAC] write failed: %s\n", esp_err_to_name(err));
@@ -129,4 +149,5 @@ private:
     uint8_t _buf[512];
     size_t  _fill = 0;
     uint8_t _vol = 60;
+    uint32_t _samples = 0;
 };
