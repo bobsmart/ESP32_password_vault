@@ -173,6 +173,59 @@ static void show_screen(lv_obj_t* which) {
 // =============================================================================
 // Images / slideshow
 //
+// A memory sink for HTTPClient::writeToStream(): it decodes chunked transfer
+// encoding and fixed-length bodies alike, and stores raw bytes (c_str() would
+// truncate a JPEG at the first NUL).
+// =============================================================================
+class MemSink : public Stream {
+public:
+    explicit MemSink(size_t limit) : _limit(limit) {}
+    ~MemSink() { free(_buf); }
+
+    size_t write(uint8_t b) override { return write(&b, 1); }
+
+    size_t write(const uint8_t* data, size_t n) override {
+        if (_len + n > _limit) n = _limit - _len;
+        if (n == 0) return 0;
+        if (_len + n > _cap) {
+            size_t nc = _cap ? _cap : 32768;
+            while (nc < _len + n) nc *= 2;
+            if (nc > _limit) nc = _limit;
+            uint8_t* nb = (uint8_t*)realloc(_buf, nc);
+            if (!nb) return 0;
+            _buf = nb;
+            _cap = nc;
+        }
+        memcpy(_buf + _len, data, n);
+        _len += n;
+        return n;
+    }
+
+    int available() override { return 0; }
+    int read() override { return -1; }
+    int peek() override { return -1; }
+    void flush() override {}
+
+    size_t length() const { return _len; }
+
+    uint8_t* release() {
+        uint8_t* b = _buf;
+        _buf = nullptr;
+        _len = 0;
+        _cap = 0;
+        return b;
+    }
+
+private:
+    uint8_t* _buf   = nullptr;
+    size_t   _len   = 0;
+    size_t   _cap   = 0;
+    size_t   _limit = 0;
+};
+
+// =============================================================================
+
+//
 // Every HTTP request runs in a worker task on core 0. Doing a blocking GET
 // inside loop()/lv_timer_handler() starves the idle task and trips the task
 // watchdog -> panic reset (blank screen, then back to the home screen).
@@ -197,10 +250,14 @@ static void slideshow_step(int delta);
 static void slideshow_show_current(void);
 
 static bool http_download(const char* url, uint8_t** out_buf, size_t* out_len) {
-    HTTPClient http;
-    NetworkClient client;
+    static HTTPClient http;
+    static NetworkClient client;
+
+    const size_t MAX_IMG = 200000;      // no PSRAM on the CYD
+
     http.setConnectTimeout(5000);
     http.setTimeout(8000);
+    http.setReuse(false);
 
     if (!http.begin(client, url)) {
         Serial.printf("[IMG] begin failed %s\n", url);
@@ -216,32 +273,27 @@ static bool http_download(const char* url, uint8_t** out_buf, size_t* out_len) {
         return false;
     }
 
-    int len = http.getSize();
-    if (len <= 0 || len > 250000) {
-        Serial.printf("[IMG] size %d rejected: %s\n", len, url);
+    int len = http.getSize();           // -1 => chunked
+    if (len > (int)MAX_IMG) {
+        Serial.printf("[IMG] %d bytes rejected: %s\n", len, url);
         http.end();
         return false;
     }
 
-    uint8_t* buf = (uint8_t*)malloc(len);
-    if (!buf) {
-        Serial.println("[IMG] out of memory");
-        http.end();
-        return false;
-    }
-
-    NetworkClient* st = http.getStreamPtr();
-    int got = st->readBytes(buf, len);
+    MemSink sink(MAX_IMG);
+    int written = http.writeToStream(&sink);   // decodes chunked framing
     http.end();
 
-    if (got != len) {
-        Serial.printf("[IMG] short read %d/%d\n", got, len);
-        free(buf);
+    if (written <= 0 || sink.length() == 0) {
+        Serial.printf("[IMG] empty response (%d / %d): %s\n", code, len, url);
         return false;
     }
 
-    *out_buf = buf;
-    *out_len = (size_t)len;
+    size_t got = sink.length();
+    if (len < 0) Serial.printf("[IMG] chunked, %u bytes: %s\n", (unsigned)got, url);
+
+    *out_buf = sink.release();
+    *out_len = got;
     return true;
 }
 
@@ -783,8 +835,8 @@ static volatile bool s_diag_busy = false;
 
 // Probe one URL the way the app does (same auth), print status + magic bytes
 static void diag_probe_url(const char* label, const char* url) {
-    HTTPClient http;
-    NetworkClient client;
+    static HTTPClient http;        // large objects stay off the task stack
+    static NetworkClient client;
     http.setConnectTimeout(5000);
     http.setTimeout(8000);
 
@@ -988,7 +1040,7 @@ static void settings_row_cb(lv_event_t* e) {
         case ROW_DIAG: {
             if (!s_diag_busy) {
                 s_diag_busy = true;
-                if (xTaskCreatePinnedToCore(diag_task, "diag", 4096, nullptr, 1, nullptr, 0) != pdPASS) {
+                if (xTaskCreatePinnedToCore(diag_task, "diag", 10240, nullptr, 1, nullptr, 0) != pdPASS) {
                     Serial.println("[DIAG] task create failed");
                     s_diag_busy = false;
                 } else {

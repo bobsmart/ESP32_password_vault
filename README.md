@@ -309,6 +309,26 @@ A blocking `HTTPClient::GET()` inside `loop()` starves the idle task for longer 
 watchdog, so the board panics and reboots — the symptom is a blank screen followed by the home
 menu. Requests are therefore dispatched to `netjob`; `loop()` only copies the result in and renders.
 
+## Chunked transfer encoding
+
+The media server may send bodies **without `Content-Length`**, using HTTP chunked transfer
+encoding (`HTTPClient::getSize()` then returns `-1`). Reading the raw socket in that case yields
+the framing itself as data:
+
+```
+HTTP 200, -1 bytes, head: 31 34 63 0D 0A 3C 68 74 6D 6C 3E   ← "14c\r\n<html>"
+```
+
+A JPEG or MP3 arriving like that is garbage to any decoder, which is why both playback paths
+appeared broken while the network was fine. Handled in two places:
+
+* **images** — `http.writeToStream(MemSink)`, which decodes chunk framing and stores raw bytes
+  (a `String` would truncate at the first NUL in a JPEG)
+* **audio** — `AudioFileSourceHttpAuth` runs a chunk state machine (`<hex size>\r\n<data>\r\n`,
+  ending with a zero-length chunk) and hands the decoder only payload bytes
+
+Directory listings were unaffected because `rd_list()` already used `getString()`.
+
 ## Directory listing parsing
 
 `rd_list()` scans for `<a>` tags and reads the `href` attribute case-insensitively, accepting

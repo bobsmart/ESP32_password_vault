@@ -211,11 +211,16 @@ const char* net_status_text(void) {
 
 bool net_mdns_start(const char* hostname) {
     if (!hostname || !hostname[0]) return false;
+
+    static bool started = false;
+    if (started) return true;          // avoids 'Service already exists' spam
+
     if (!MDNS.begin(hostname)) {
         Serial.printf("[MDNS] start failed for '%s'\n", hostname);
         return false;
     }
     MDNS.addService("http", "tcp", 80);
+    started = true;
     Serial.printf("[MDNS] %s.local  (server URLs may use .local names)\n", hostname);
     return true;
 }

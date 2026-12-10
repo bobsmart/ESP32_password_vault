@@ -59,10 +59,15 @@ public:
             return false;
         }
 
-        _size = _http.getSize();
+        _size = _http.getSize();          // -1 => chunked (no Content-Length)
+        _chunked = (_size < 0);
+        _chunk_left = 0;
+        _chunk_eof = false;
+
         _pos = 0;
         _is_open = true;
-        Serial.printf("[AUDIO] streaming %s (%d bytes)\n", _url, _size);
+        Serial.printf("[AUDIO] streaming %s (%d bytes%s)\n", _url, _size,
+                      _chunked ? ", chunked" : "");
         return true;
     }
 
@@ -118,6 +123,8 @@ private:
         NetworkClient* st = _http.getStreamPtr();
         if (!st || !_http.connected()) return 0;
 
+        if (_chunked) return readChunked((uint8_t*)data, len, nonBlock);
+
         if (nonBlock) {
             int avail = st->available();
             if (avail <= 0) return 0;
@@ -142,6 +149,68 @@ private:
         return (got > 0) ? (uint32_t)got : 0;
     }
 
+    // HTTP chunked transfer: the body arrives as "<hex size>\r\n<data>\r\n",
+    // repeated, ending with a zero-length chunk. Reading the raw socket without
+    // stripping that framing feeds the decoder garbage.
+    bool nextChunk() {
+        NetworkClient* st = _http.getStreamPtr();
+        if (!st) return false;
+
+        char line[16];
+        int li = 0;
+        uint32_t t0 = millis();
+
+        while (li < (int)sizeof(line) - 1) {
+            while (st->available() == 0) {
+                if (!_http.connected()) return false;
+                if (millis() - t0 > 3000) return false;
+                delay(2);
+            }
+            int c = st->read();
+            if (c < 0) break;
+            if (c == '\r') continue;
+            if (c == '\n') break;
+            line[li++] = (char)c;
+            t0 = millis();
+        }
+        line[li] = '\0';
+        if (li == 0) return false;
+
+        _chunk_left = (uint32_t)strtoul(line, nullptr, 16);
+        if (_chunk_left == 0) {
+            _chunk_eof = true;
+            return false;
+        }
+        return true;
+    }
+
+    uint32_t readChunked(uint8_t* out, uint32_t len, bool nonBlock) {
+        NetworkClient* st = _http.getStreamPtr();
+        uint32_t total = 0;
+
+        while (total < len && !_chunk_eof) {
+            if (_chunk_left == 0 && !nextChunk()) break;
+
+            uint32_t want = _chunk_left;
+            if (want > len - total) want = len - total;
+
+            uint32_t t0 = millis();
+            while (st->available() == 0) {
+                if (!_http.connected()) return total;
+                if (nonBlock && total > 0) return total;
+                if (millis() - t0 > 3000) return total;
+                delay(5);
+            }
+
+            int n = st->read(out + total, want);
+            if (n <= 0) break;
+            total += (uint32_t)n;
+            _chunk_left -= (uint32_t)n;
+            _pos += (uint32_t)n;
+        }
+        return total;
+    }
+
     NetworkClient _client;
     HTTPClient    _http;
     char          _url[192]  = {0};
@@ -150,4 +219,7 @@ private:
     uint32_t      _pos = 0;
     int           _size = -1;
     bool          _is_open = false;
+    bool          _chunked = false;
+    uint32_t      _chunk_left = 0;
+    bool          _chunk_eof = false;
 };
