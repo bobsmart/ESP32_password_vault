@@ -2,6 +2,8 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <Preferences.h>
+#include <ESPmDNS.h>
+#include <HTTPClient.h>
 #include <string.h>
 
 static const char* NVS_NS = "cydmedia";
@@ -203,6 +205,45 @@ const char* net_ip_string(void) {
 
 const char* net_status_text(void) {
     return s_status;
+}
+
+bool net_mdns_start(const char* hostname) {
+    if (!hostname || !hostname[0]) return false;
+    if (!MDNS.begin(hostname)) {
+        Serial.printf("[MDNS] start failed for '%s'\n", hostname);
+        return false;
+    }
+    MDNS.addService("http", "tcp", 80);
+    Serial.printf("[MDNS] %s.local  (server URLs may use .local names)\n", hostname);
+    return true;
+}
+
+bool net_probe_url(const char* url, uint32_t timeout_ms) {
+    if (!url || !url[0]) return false;
+
+    HTTPClient http;
+    WiFiClient client;
+    http.setConnectTimeout(timeout_ms);
+    http.setTimeout(timeout_ms);
+
+    if (!http.begin(client, url)) {
+        Serial.printf("[SRV] cannot parse URL '%s'\n", url);
+        return false;
+    }
+
+    int code = http.GET();       // 4xx/5xx still proves the host answered
+    http.end();
+
+    if (code > 0) {
+        Serial.printf("[SRV] %s answered: HTTP %d\n", url, code);
+        return true;
+    }
+
+    Serial.printf("[SRV] %s unreachable (%d)\n", url, code);
+    Serial.printf("[SRV] this device is %s - if the server IP changed with the network,\n",
+                  s_ip);
+    Serial.println("[SRV] update Settings -> Server, or use http://<host>.local:8000/");
+    return false;
 }
 
 int net_scan(char out[][NET_SSID_LEN], int max) {

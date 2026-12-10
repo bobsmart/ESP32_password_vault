@@ -24,6 +24,8 @@ typedef struct {
 // autoindex, WebDAV-ish) and parse the <a href> entries into out[].
 // url must be an absolute http:// URL.
 // user/pass are the .htpasswd credentials (pass "" for no auth)
+// Returns the number of entries, or a NEGATIVE value on failure:
+//   -1 transport error (no route / host down / DNS), -<code> for an HTTP error (e.g. -404)
 int rd_list(const char* url, const char* user, const char* pass,
             rd_entry_t* out, int max_entries);
 

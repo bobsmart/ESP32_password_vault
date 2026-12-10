@@ -109,6 +109,27 @@ The firmware now retries three times with a **full radio reset** between attempt
 | `auth mode` enterprise | 802.1X, unsupported |
 | visible, right password, still refused | router-side MAC filtering or **PMF / 802.11w required** — disable it |
 
+### The server URL is tied to the LAN it was typed on
+
+Changing networks changes the **server's** IP, not just the CYD's. The device now probes the
+stored Server right after associating and says so on screen and in the log:
+
+```
+[NET] connected on attempt 2, IP 192.168.84.81, RSSI -66 dBm, ch 2
+[SRV] http://192.168.86.24:8000/ unreachable (-1)
+[SRV] this device is 192.168.84.81 - if the server IP changed with the network,
+[SRV] update Settings -> Server, or use http://<host>.local:8000/
+```
+
+Point **Server** at an mDNS name and it follows the machine across networks:
+
+```
+http://mypc.local:8000/          # Windows 10+, macOS, Linux with avahi-daemon
+```
+mDNS is started on the device as `cyd.local` after every successful connect, which also enables
+`.local` resolution for the server hostname. If the router blocks multicast, fall back to the
+numeric IP.
+
 The Settings screen shows the failure reason on the Network row and on the home screen, so the
 device is diagnosable without a serial console.
 

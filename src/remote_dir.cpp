@@ -116,7 +116,7 @@ int rd_list(const char* url, const char* user, const char* pass,
 
     if (!http.begin(client, url)) {
         Serial.printf("[HTTP] begin failed: %s\n", url);
-        return 0;
+        return -1;
     }
 
     // .htpasswd / HTTP Basic auth when credentials were configured
@@ -126,9 +126,10 @@ int rd_list(const char* url, const char* user, const char* pass,
 
     int code = http.GET();
     if (code != 200) {
-        Serial.printf("[HTTP] GET %s -> %d\n", url, code);
+        Serial.printf("[HTTP] GET %s -> %d%s\n", url, code,
+                      (code < 0) ? "  (no connection: wrong server IP, or server down)" : "");
         http.end();
-        return 0;
+        return (code < 0) ? -1 : -code;
     }
 
     String body = http.getString();

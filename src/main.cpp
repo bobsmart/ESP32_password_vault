@@ -52,6 +52,7 @@ static lv_obj_t* s_lbl_audio_state = nullptr;
 
 // settings widgets
 static lv_obj_t* s_lbl_net = nullptr;      // status line on the home screen
+static volatile int s_srv_state = 0;        // 0 unknown, 1 reachable, 2 unreachable
 static lv_obj_t* s_edit_modal = nullptr;
 
 typedef enum { MODE_MUSIC = 0, MODE_IMAGES = 1 } browse_mode_t;
@@ -490,8 +491,27 @@ static void open_browse(browse_mode_t mode) {
 
 static void browse_on_loaded(void) {
     int n = s_entry_count;
-    if (n < 0) n = 0;
     if (n > RD_MAX_ENTRIES) n = RD_MAX_ENTRIES;
+
+    if (n < 0) {
+        // transport failure (-1) or HTTP error (-404 ...): say so, do not pretend
+        lv_obj_clean(s_list);
+        char msg[96];
+        if (n == -1) snprintf(msg, sizeof(msg), " server unreachable");
+        else         snprintf(msg, sizeof(msg), " HTTP %d from server", -n);
+
+        lv_obj_t* b = lv_list_add_btn(s_list, LV_SYMBOL_WARNING, msg);
+        lv_obj_set_style_text_color(b, lv_color_hex(0xFF5555), LV_PART_MAIN);
+
+        lv_obj_t* u = lv_list_add_btn(s_list, LV_SYMBOL_DIRECTORY, s_dir_url);
+        lv_obj_set_style_text_color(u, lv_color_hex(0x888899), LV_PART_MAIN);
+
+        lv_obj_t* h = lv_list_add_btn(s_list, LV_SYMBOL_SETTINGS, " check Settings -> Server");
+        lv_obj_set_style_text_color(h, lv_color_hex(0xAAAAAA), LV_PART_MAIN);
+        s_srv_state = 2;
+        return;
+    }
+    if (n == 0) n = 0;
 
     // <server>/music or <server>/pics missing? fall back to the server root once
     if (n == 0 && strcmp(s_dir_url, s_cfg.server) != 0) {
@@ -762,10 +782,46 @@ static void open_scan_modal(void) {
 static volatile bool s_conn_busy = false;
 static volatile bool s_conn_done = false;
 
+static void link_after_connect(void) {
+    if (!net_is_connected()) { s_srv_state = 0; return; }
+
+    net_mdns_start("cyd");
+
+    bool ok = net_probe_url(s_cfg.server, 4000);
+    s_srv_state = ok ? 1 : 2;
+
+    if (!ok) {
+        Serial.println("[SRV] WiFi is up but the media server did not answer.");
+        Serial.printf("[SRV] stored Server = %s\n", s_cfg.server);
+    }
+}
+
+static void update_link_label(void) {
+    if (!s_lbl_net) return;
+
+    const char* txt;
+    lv_color_t col;
+
+    if (!net_is_connected()) {
+        txt = net_status_text();
+        col = lv_color_hex(0xFFAA00);
+    } else if (s_srv_state == 2) {
+        txt = "WiFi ok - media server unreachable";
+        col = lv_color_hex(0xFF5555);
+    } else {
+        txt = net_ip_string();
+        col = lv_color_hex(0x8888AA);
+    }
+
+    lv_label_set_text(s_lbl_net, txt);
+    lv_obj_set_style_text_color(s_lbl_net, col, LV_PART_MAIN);
+}
+
 static void connect_task(void* arg) {
     (void)arg;
     bool ok = net_connect(&s_cfg, 24000);
     Serial.printf("[SET] connect %s (%s)\n", ok ? "OK" : "FAILED", net_status_text());
+    if (ok) link_after_connect();
     s_conn_busy = false;
     s_conn_done = true;
     vTaskDelete(nullptr);
@@ -1156,10 +1212,14 @@ void setup() {
     build_slideshow();
     show_screen(s_home);
 
-    bool ok = net_connect(&s_cfg, 20000);
-    if (s_lbl_net) lv_label_set_text(s_lbl_net, ok ? net_ip_string() : net_status_text());
-    if (ok) Serial.printf("[NET] IP %s\n", net_ip_string());
-    else    Serial.println("[NET] offline - open Settings");
+    bool ok = net_connect(&s_cfg, 24000);
+    if (ok) {
+        Serial.printf("[NET] IP %s\n", net_ip_string());
+        link_after_connect();
+    } else {
+        Serial.println("[NET] offline - open Settings");
+    }
+    update_link_label();
 
     Serial.println("[UI] ready");
 }
@@ -1170,9 +1230,7 @@ void loop() {
     // the WiFi connect task finished
     if (s_conn_done) {
         s_conn_done = false;
-        if (s_lbl_net) {
-            lv_label_set_text(s_lbl_net, net_is_connected() ? net_ip_string() : net_status_text());
-        }
+        update_link_label();
         settings_rebuild();
     }
 

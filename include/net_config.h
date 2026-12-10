@@ -30,6 +30,13 @@ void net_config_defaults(net_config_t* cfg);
 bool net_connect(const net_config_t* cfg, uint32_t timeout_ms);
 
 bool net_is_connected(void);
+
+// mDNS so a server can be addressed as http://myhost.local:8000/ and survive a
+// change of LAN (its numeric IP will not)
+bool net_mdns_start(const char* hostname);
+
+// Quick reachability check of a URL (used to warn when Server points at a stale IP)
+bool net_probe_url(const char* url, uint32_t timeout_ms);
 const char* net_ip_string(void);
 
 // WiFi.status() in words, for the UI
