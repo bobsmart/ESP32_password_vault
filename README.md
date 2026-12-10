@@ -86,9 +86,17 @@ If a root is missing or empty the firmware falls back to the server root, so oth
 **Home → Music** — browses `<server>/music/`, tap an `.mp3` to stream it. The fixed dock
 has play/pause, stop and a volume slider; the track name scrolls at the top of the dock.
 
-**Home → Images** — browses `<server>/pics/`, tap any `.jpg/.png/.bmp` to start a full-screen slideshow from
-that photo. It auto-advances every *slide interval* seconds (Settings, 3–60 s). Touch the
-screen to stop.
+**Home → Images** — lists `<server>/pics/` and **starts the slideshow automatically** from the
+first photo; tap a specific file in the list to start there instead. It auto-advances every
+*slide interval* seconds (Settings, 3→60 s).
+
+Slideshow touch controls:
+
+| Gesture | Action |
+| :--- | :--- |
+| tap **right** half | next image |
+| tap **left** half | previous image |
+| **double tap** | exit back to the home menu |
 
 **Home → Settings** — a scrollable menu (everything fits the landscape screen):
 
@@ -148,6 +156,20 @@ Expected boot log:
 
 LVGL is touched only from the Arduino `loop()` task (core 1); the decoder owns core 0.
 
+## Threading model (why a blocking HTTP call used to reset the board)
+
+Nothing network-related runs in the LVGL/`loop()` task:
+
+| Task | Core | Runs |
+| :--- | :--- | :--- |
+| `loop()` (Arduino) | 1 | LVGL rendering + input, applies finished job results |
+| `netjob` (on demand) | 0 | directory listing, image download |
+| `ap` (audio) | 0 | MP3 decode + DAC output |
+
+A blocking `HTTPClient::GET()` inside `loop()` starves the idle task for longer than the 5 s task
+watchdog, so the board panics and reboots — the symptom is a blank screen followed by the home
+menu. Requests are therefore dispatched to `netjob`; `loop()` only copies the result in and renders.
+
 ## Known limitations
 
 * 8-bit DAC through a ~4 kHz filter — podcasts/audiobooks sound fine, music is muffled
@@ -155,5 +177,6 @@ LVGL is touched only from the Arduino `loop()` task (core 1); the decoder owns c
 * No TLS — plain `http://` only (a `https://` URL will fail)
 * **2.4 GHz WiFi only** — the ESP32 has no 5 GHz radio, so a 5 GHz-only SSID will not appear in
   the scan list and cannot connect
-* Slideshow downloads each photo on demand, so a slow link shows a visible pause per image
+* Slideshow downloads each photo on demand (in the worker task), so a slow link pauses between
+  images — the current photo stays on screen meanwhile
 * `arduino-audio-tools`' analog output was rejected: it enables both DAC channels

@@ -171,16 +171,43 @@ static void show_screen(lv_obj_t* which) {
 
 // =============================================================================
 // Images / slideshow
+//
+// Every HTTP request runs in a worker task on core 0. Doing a blocking GET
+// inside loop()/lv_timer_handler() starves the idle task and trips the task
+// watchdog -> panic reset (blank screen, then back to the home screen).
 // =============================================================================
-static bool draw_remote_image(const char* url) {
-    // .htpasswd aware: fetch with HTTPClient, then decode from RAM.
-    // CYD has no PSRAM, so we cap the download and free it immediately.
+enum { JOB_NONE = 0, JOB_LIST = 1, JOB_IMAGE = 2 };
+
+static volatile int    s_job_kind = JOB_NONE;
+static volatile bool   s_job_busy = false;
+static volatile bool   s_job_ok   = false;
+static volatile bool   s_job_done = false;
+static char            s_job_url[NET_SERVER_LEN + 96];
+static char            s_img_url[NET_SERVER_LEN + 96];
+
+static rd_entry_t      s_fetched[RD_MAX_ENTRIES];
+static volatile int    s_fetched_count = 0;
+
+static uint8_t*        s_img_buf = nullptr;
+static volatile size_t s_img_len = 0;
+
+static bool            s_images_autostart = false;
+static volatile bool   s_slide_pending = false;
+
+static void browse_render(void);
+static void slideshow_step(int delta);
+static void slideshow_show_current(void);
+
+static bool http_download(const char* url, uint8_t** out_buf, size_t* out_len) {
     HTTPClient http;
     NetworkClient client;
-    http.setConnectTimeout(6000);
+    http.setConnectTimeout(5000);
     http.setTimeout(8000);
 
-    if (!http.begin(client, url)) return false;
+    if (!http.begin(client, url)) {
+        Serial.printf("[IMG] begin failed %s\n", url);
+        return false;
+    }
     if (s_cfg.http_user[0]) http.setAuthorization(s_cfg.http_user, s_cfg.http_pass);
 
     int code = http.GET();
@@ -193,14 +220,14 @@ static bool draw_remote_image(const char* url) {
 
     int len = http.getSize();
     if (len <= 0 || len > 250000) {
-        Serial.printf("[IMG] size %d out of range: %s\n", len, url);
+        Serial.printf("[IMG] size %d rejected: %s\n", len, url);
         http.end();
         return false;
     }
 
     uint8_t* buf = (uint8_t*)malloc(len);
     if (!buf) {
-        Serial.println("[IMG] out of memory for image");
+        Serial.println("[IMG] out of memory");
         http.end();
         return false;
     }
@@ -209,22 +236,59 @@ static bool draw_remote_image(const char* url) {
     int got = st->readBytes(buf, len);
     http.end();
 
-    bool ok = false;
-    const char* dot = strrchr(url, '.');
-    if (got == len && dot) {
-        if (strcasecmp(dot, ".jpg") == 0 || strcasecmp(dot, ".jpeg") == 0) {
-            ok = tft.drawJpg(buf, (uint32_t)len, 0, 0, SCR_W, SCR_H, 0, 0,
-                             lgfx::jpeg_div::jpeg_div_t::JPEG_DIV_NONE);
-        } else if (strcasecmp(dot, ".png") == 0) {
-            ok = tft.drawPng(buf, (uint32_t)len, 0, 0, SCR_W, SCR_H, 0, 0,
-                             lgfx::jpeg_div::jpeg_div_t::JPEG_DIV_NONE);
-        }
-    } else {
+    if (got != len) {
         Serial.printf("[IMG] short read %d/%d\n", got, len);
+        free(buf);
+        return false;
     }
 
-    free(buf);
-    return ok;
+    *out_buf = buf;
+    *out_len = (size_t)len;
+    return true;
+}
+
+static void net_job_task(void* arg) {
+    (void)arg;
+
+    if (s_job_kind == JOB_LIST) {
+        int n = rd_list(s_job_url, s_cfg.http_user, s_cfg.http_pass,
+                        s_fetched, RD_MAX_ENTRIES);
+        s_fetched_count = n;
+        s_job_ok = true;                 // "0 entries" is a valid result
+    } else if (s_job_kind == JOB_IMAGE) {
+        uint8_t* b = nullptr;
+        size_t   l = 0;
+        if (http_download(s_job_url, &b, &l)) {
+            s_img_buf = b;
+            s_img_len = l;
+            s_job_ok  = true;
+        }
+    }
+
+    s_job_busy = false;
+    s_job_done = true;
+    vTaskDelete(nullptr);
+}
+
+static void net_start(int kind, const char* url) {
+    if (s_job_busy) {
+        Serial.println("[JOB] busy, request dropped");
+        return;
+    }
+
+    strncpy(s_job_url, url, sizeof(s_job_url) - 1);
+    s_job_url[sizeof(s_job_url) - 1] = '\0';
+
+    s_job_kind = kind;
+    s_job_ok   = false;
+    s_job_done = false;
+    s_job_busy = true;
+
+    if (xTaskCreatePinnedToCore(net_job_task, "netjob", 8192, nullptr, 1, nullptr, 0) != pdPASS) {
+        Serial.println("[JOB] task create failed");
+        s_job_busy = false;
+        s_job_done = true;
+    }
 }
 
 static int slideshow_collect(int* idxs, int cap) {
@@ -233,6 +297,37 @@ static int slideshow_collect(int* idxs, int cap) {
         if (!s_entries[i].is_dir && rd_is_image(s_entries[i].name)) idxs[n++] = i;
     }
     return n;
+}
+
+static void slideshow_image_ready(void) {
+    if (!s_job_ok || !s_img_buf || s_img_len == 0) {
+        Serial.println("[SLIDE] image load failed");
+        return;
+    }
+
+    const char* dot = strrchr(s_img_url, '.');
+    bool ok = false;
+
+    if (dot) {
+        if (strcasecmp(dot, ".jpg") == 0 || strcasecmp(dot, ".jpeg") == 0) {
+            ok = tft.drawJpg(s_img_buf, (uint32_t)s_img_len, 0, 0, SCR_W, SCR_H, 0, 0,
+                             lgfx::jpeg_div::jpeg_div_t::JPEG_DIV_NONE);
+        } else if (strcasecmp(dot, ".png") == 0) {
+            ok = tft.drawPng(s_img_buf, (uint32_t)s_img_len, 0, 0, SCR_W, SCR_H, 0, 0,
+                             lgfx::jpeg_div::jpeg_div_t::JPEG_DIV_NONE);
+        }
+    }
+
+    free(s_img_buf);
+    s_img_buf = nullptr;
+    s_img_len = 0;
+
+    if (!ok) Serial.println("[SLIDE] decode failed");
+
+    if (s_slide_pending && s_slide_active) {
+        s_slide_pending = false;
+        slideshow_show_current();
+    }
 }
 
 static void slideshow_show_current(void) {
@@ -245,18 +340,59 @@ static void slideshow_show_current(void) {
 
     Serial.printf("[SLIDE] %d/%d %s\n", s_slide_idx + 1, n, s_entries[ei].name);
 
-    if (!draw_remote_image(s_entries[ei].url)) {
-        Serial.println("[SLIDE] draw failed");
-    }
+    strncpy(s_img_url, s_entries[ei].url, sizeof(s_img_url) - 1);
+    s_img_url[sizeof(s_img_url) - 1] = '\0';
+
+    s_slide_pending = false;
+    net_start(JOB_IMAGE, s_img_url);
     s_slide_last = millis();
 }
 
-static void slideshow_close_cb(lv_event_t* e) {
-    (void)e;
+static void slideshow_step(int delta) {
+    int idxs[RD_MAX_ENTRIES];
+    int n = slideshow_collect(idxs, RD_MAX_ENTRIES);
+    if (n == 0) return;
+
+    int next = s_slide_idx + delta;
+    while (next < 0)  next += n;
+    s_slide_idx = next % n;
+
+    if (s_job_busy) {          // a download is running: show this one when it lands
+        s_slide_pending = true;
+        return;
+    }
+    slideshow_show_current();
+}
+
+static void slideshow_exit(void) {
     s_slide_active = false;
-    lv_obj_add_flag(s_slide, LV_OBJ_FLAG_HIDDEN);
-    show_screen(s_browse);
+    if (s_slide) lv_obj_add_flag(s_slide, LV_OBJ_FLAG_HIDDEN);
+    show_screen(s_home);
     lv_obj_invalidate(lv_scr_act());
+    Serial.println("[SLIDE] exit");
+}
+
+static uint32_t s_slide_tap_ms = 0;
+
+// Right half = next, left half = previous, double tap = exit to the menu
+static void slideshow_click_cb(lv_event_t* e) {
+    (void)e;
+
+    lv_point_t p = { SCR_W / 2, 0 };
+    lv_indev_t* indev = lv_indev_get_act();
+    if (indev) lv_indev_get_point(indev, &p);
+
+    uint32_t now = millis();
+    if (s_slide_tap_ms && (now - s_slide_tap_ms) < 350) {
+        s_slide_tap_ms = 0;
+        Serial.println("[SLIDE] double tap");
+        slideshow_exit();
+        return;
+    }
+    s_slide_tap_ms = now;
+
+    if (p.x < SCR_W / 2) slideshow_step(-1);
+    else                 slideshow_step(+1);
 }
 
 static void slideshow_start(int entry_idx) {
@@ -264,7 +400,10 @@ static void slideshow_start(int entry_idx) {
 
     int idxs[RD_MAX_ENTRIES];
     int n = slideshow_collect(idxs, RD_MAX_ENTRIES);
-    if (n == 0) return;
+    if (n == 0) {
+        Serial.println("[SLIDE] no images to show");
+        return;
+    }
 
     s_slide_idx = 0;
     for (int i = 0; i < n; i++) {
@@ -272,7 +411,9 @@ static void slideshow_start(int entry_idx) {
     }
 
     s_slide_active = true;
+    s_slide_tap_ms = 0;
     lv_obj_clear_flag(s_slide, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_foreground(s_slide);
     slideshow_show_current();
 }
 
@@ -297,7 +438,6 @@ static void start_stream(const char* url, const char* name) {
 }
 
 static void audio_event(int event) {
-    // Runs in the decoder task context: only flip a flag here.
     s_playing = false;
     Serial.printf("[AP] event %d\n", event);
 }
@@ -305,7 +445,15 @@ static void audio_event(int event) {
 // =============================================================================
 // Browsing
 // =============================================================================
-static void browse_render(void);
+static void browse_show_loading(void) {
+    if (!s_list) return;
+    lv_obj_clean(s_list);
+    if (s_lbl_browse_title) {
+        lv_label_set_text(s_lbl_browse_title, s_mode == MODE_MUSIC ? "Music" : "Images");
+    }
+    lv_obj_t* b = lv_list_add_btn(s_list, LV_SYMBOL_DOWNLOAD, " loading...");
+    lv_obj_set_style_text_color(b, lv_color_hex(0x00E5FF), LV_PART_MAIN);
+}
 
 static void back_to_home_cb(lv_event_t* e) {
     (void)e;
@@ -314,6 +462,63 @@ static void back_to_home_cb(lv_event_t* e) {
     s_slide_active = false;
     if (s_slide) lv_obj_add_flag(s_slide, LV_OBJ_FLAG_HIDDEN);
     show_screen(s_home);
+}
+
+static void browse_request(const char* url) {
+    strncpy(s_dir_url, url, sizeof(s_dir_url) - 1);
+    s_dir_url[sizeof(s_dir_url) - 1] = '\0';
+    browse_show_loading();
+    net_start(JOB_LIST, s_dir_url);
+}
+
+static void make_mode_root(browse_mode_t mode, const char* base, char* out, size_t cap) {
+    const char* sub = (mode == MODE_MUSIC) ? "music/" : "pics/";
+    size_t bl = strlen(base);
+    bool trailing_slash = (bl > 0 && base[bl - 1] == '/');
+    snprintf(out, cap, "%s%s%s", base, trailing_slash ? "" : "/", sub);
+}
+
+static void open_browse(browse_mode_t mode) {
+    s_mode = mode;
+    make_mode_root(mode, s_cfg.server, s_root_url, sizeof(s_root_url));
+    s_images_autostart = (mode == MODE_IMAGES);
+
+    Serial.printf("[BROWSE] root %s\n", s_root_url);
+
+    show_screen(s_browse);
+    browse_request(s_root_url);
+}
+
+static void browse_on_loaded(void) {
+    // copy the worker's result into the UI-visible array
+    int n = s_fetched_count;
+    if (n < 0) n = 0;
+    if (n > RD_MAX_ENTRIES) n = RD_MAX_ENTRIES;
+    memcpy(s_entries, s_fetched, sizeof(rd_entry_t) * (size_t)n);
+    s_entry_count = n;
+
+    // <server>/music or <server>/pics missing? fall back to the server root once
+    if (n == 0 && strcmp(s_dir_url, s_cfg.server) != 0) {
+        Serial.printf("[BROWSE] '%s' empty/unavailable, falling back to %s\n",
+                      s_dir_url, s_cfg.server);
+        strncpy(s_root_url, s_cfg.server, sizeof(s_root_url) - 1);
+        s_root_url[sizeof(s_root_url) - 1] = '\0';
+        browse_request(s_cfg.server);
+        return;
+    }
+
+    browse_render();
+
+    // Images: list the folder, then start the slideshow automatically
+    if (s_images_autostart && s_mode == MODE_IMAGES) {
+        s_images_autostart = false;
+        int idxs[RD_MAX_ENTRIES];
+        if (slideshow_collect(idxs, RD_MAX_ENTRIES) > 0) {
+            slideshow_start(idxs[0]);
+        } else {
+            Serial.println("[SLIDE] pics folder has no images");
+        }
+    }
 }
 
 static void browse_back_cb(lv_event_t* e) {
@@ -345,9 +550,7 @@ static void browse_back_cb(lv_event_t* e) {
         up[sizeof(up) - 1] = '\0';
     }
 
-    strncpy(s_dir_url, up, sizeof(s_dir_url) - 1);
-    s_dir_url[sizeof(s_dir_url) - 1] = '\0';
-    browse_render();
+    browse_request(up);
 }
 
 static void entry_click_cb(lv_event_t* e) {
@@ -357,14 +560,13 @@ static void entry_click_cb(lv_event_t* e) {
     rd_entry_t* en = &s_entries[i];
 
     if (en->is_dir) {
-        strncpy(s_dir_url, en->url, sizeof(s_dir_url) - 1);
-        s_dir_url[sizeof(s_dir_url) - 1] = '\0';
-        browse_render();
+        // request asynchronously: never clean the list from inside its own event
+        browse_request(en->url);
         return;
     }
 
     if (s_mode == MODE_MUSIC) start_stream(en->url, en->name);
-    else                       slideshow_start(i);
+    else                      slideshow_start(i);
 }
 
 static void browse_render(void) {
@@ -376,26 +578,11 @@ static void browse_render(void) {
     }
 
     if (!net_is_connected()) {
-        lv_obj_t* b = lv_list_add_btn(s_list, LV_SYMBOL_WARNING, "WiFi offline");
+        lv_obj_t* b = lv_list_add_btn(s_list, LV_SYMBOL_WARNING, " WiFi offline");
         lv_obj_set_style_text_color(b, lv_color_hex(0xFFAA00), LV_PART_MAIN);
         lv_obj_t* b2 = lv_list_add_btn(s_list, LV_SYMBOL_SETTINGS, " open Settings");
         lv_obj_set_style_text_color(b2, lv_color_hex(0xAAAAAA), LV_PART_MAIN);
         return;
-    }
-
-    s_entry_count = rd_list(s_dir_url, s_cfg.http_user, s_cfg.http_pass,
-                            s_entries, RD_MAX_ENTRIES);
-
-    // <server>/music or <server>/pics missing (or empty)?  fall back to the server root
-    // so the device still works with other directory layouts.
-    if (s_entry_count <= 0 && strcmp(s_dir_url, s_cfg.server) != 0) {
-        Serial.printf("[BROWSE] '%s' empty or unavailable, using %s\n", s_dir_url, s_cfg.server);
-        strncpy(s_root_url, s_cfg.server, sizeof(s_root_url) - 1);
-        s_root_url[sizeof(s_root_url) - 1] = '\0';
-        strncpy(s_dir_url, s_cfg.server, sizeof(s_dir_url) - 1);
-        s_dir_url[sizeof(s_dir_url) - 1] = '\0';
-        s_entry_count = rd_list(s_dir_url, s_cfg.http_user, s_cfg.http_pass,
-                                s_entries, RD_MAX_ENTRIES);
     }
 
     int shown = 0;
@@ -416,48 +603,21 @@ static void browse_render(void) {
             snprintf(line, sizeof(line), " %s", s_entries[i].name);
         }
 
-        const char* sym = s_entries[i].is_dir
-                            ? LV_SYMBOL_DIRECTORY
-                            : (s_mode == MODE_MUSIC ? LV_SYMBOL_AUDIO : LV_SYMBOL_IMAGE);
-
-        lv_obj_t* b = lv_list_add_btn(s_list, sym, line);
-        lv_obj_set_style_text_color(b,
-                                    s_entries[i].is_dir ? lv_color_hex(0x00E5FF)
-                                                        : lv_color_hex(0xE8E8F0),
-                                    LV_PART_MAIN);
+        lv_obj_t* b = lv_list_add_btn(s_list,
+                                      s_entries[i].is_dir ? LV_SYMBOL_DIRECTORY : LV_SYMBOL_FILE,
+                                      line);
         lv_obj_set_style_text_font(b, &lv_font_montserrat_12, LV_PART_MAIN);
         lv_obj_add_event_cb(b, entry_click_cb, LV_EVENT_CLICKED, (void*)(intptr_t)i);
         shown++;
     }
 
     if (shown == 0) {
-        char none[96];
+        char none[110];
         snprintf(none, sizeof(none), s_mode == MODE_MUSIC ? " no MP3 in %s" : " no images in %s",
                  s_dir_url);
         lv_obj_t* b = lv_list_add_btn(s_list, LV_SYMBOL_FILE, none);
         lv_obj_set_style_text_color(b, lv_color_hex(0x888899), LV_PART_MAIN);
     }
-}
-
-// Media lives in a fixed subdirectory of the server: <server>/music and <server>/pics
-static void make_mode_root(browse_mode_t mode, const char* base, char* out, size_t cap) {
-    const char* sub = (mode == MODE_MUSIC) ? "music/" : "pics/";
-    size_t bl = strlen(base);
-    bool trailing_slash = (bl > 0 && base[bl - 1] == '/');
-    snprintf(out, cap, "%s%s%s", base, trailing_slash ? "" : "/", sub);
-}
-
-static void open_browse(browse_mode_t mode) {
-    s_mode = mode;
-
-    make_mode_root(mode, s_cfg.server, s_root_url, sizeof(s_root_url));
-    strncpy(s_dir_url, s_root_url, sizeof(s_dir_url) - 1);
-    s_dir_url[sizeof(s_dir_url) - 1] = '\0';
-
-    Serial.printf("[BROWSE] root %s\n", s_root_url);
-
-    show_screen(s_browse);
-    browse_render();
 }
 
 // =============================================================================
@@ -863,13 +1023,13 @@ static void build_slideshow(void) {
     lv_obj_set_style_radius(s_slide, 0, LV_PART_MAIN);
     lv_obj_set_style_pad_all(s_slide, 0, LV_PART_MAIN);
     lv_obj_clear_flag(s_slide, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_event_cb(s_slide, slideshow_close_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_event_cb(s_slide, slideshow_click_cb, LV_EVENT_CLICKED, NULL);
 
     lv_obj_t* hint = lv_label_create(s_slide);
-    lv_label_set_text(hint, "tap to stop");
+    lv_label_set_text(hint, "tap left = prev   right = next   double tap = exit");
     lv_obj_set_style_text_color(hint, lv_color_hex(0x333333), LV_PART_MAIN);
     lv_obj_set_style_text_font(hint, &lv_font_montserrat_12, LV_PART_MAIN);
-    lv_obj_align(hint, LV_ALIGN_BOTTOM_RIGHT, -6, -4);
+    lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, -2);
 
     lv_obj_add_flag(s_slide, LV_OBJ_FLAG_HIDDEN);
 }
@@ -937,17 +1097,19 @@ void setup() {
 void loop() {
     lv_timer_handler();
 
-    if (s_slide_active) {
+    // a worker task finished: apply its result here, in the UI task
+    if (s_job_done) {
+        s_job_done = false;
+        if (s_job_kind == JOB_LIST)       browse_on_loaded();
+        else if (s_job_kind == JOB_IMAGE) slideshow_image_ready();
+        s_job_kind = JOB_NONE;
+    }
+
+    // auto-advance, but never while a download is in flight
+    if (s_slide_active && !s_job_busy) {
         uint32_t dwell = (uint32_t)s_cfg.slide_sec * 1000UL;
         if (dwell < 3000UL) dwell = 3000UL;
-        if (millis() - s_slide_last >= dwell) {
-            int idxs[RD_MAX_ENTRIES];
-            int n = slideshow_collect(idxs, RD_MAX_ENTRIES);
-            if (n > 0) {
-                s_slide_idx = (s_slide_idx + 1) % n;
-                slideshow_show_current();
-            }
-        }
+        if (millis() - s_slide_last >= dwell) slideshow_step(+1);
     }
 
     delay(5);
