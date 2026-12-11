@@ -27,6 +27,8 @@
 #include "web_ui.h"
 #include "touch_soft.h"
 #include "vault_port.h"
+#include "ble_kbd.h"
+#include "hid_map.h"
 
 // -----------------------------------------------------------------------------
 // Display / LVGL plumbing
@@ -99,6 +101,7 @@ static lv_obj_t* s_ta_pin1            = nullptr;
 static lv_obj_t* s_ta_pin2            = nullptr;
 static lv_obj_t* s_lbl_pin_msg        = nullptr;
 static bool      s_unlock_pin_mode    = false;    // is the unlock field asking for a PIN?
+static lv_obj_t* s_lbl_bt_status      = nullptr;  // status screen: BLE keyboard state
 static lv_obj_t* s_kb_unlock          = nullptr;
 
 // WiFi setup screen
@@ -347,8 +350,21 @@ static void open_modal(const char* title, char* buf, size_t cap, bool secret,
 // -----------------------------------------------------------------------------
 // Status screen
 // -----------------------------------------------------------------------------
+static void refresh_bt_status(void) {
+    if (!s_lbl_bt_status) return;
+
+    if (ble_kbd_is_connected()) {
+        lv_label_set_text(s_lbl_bt_status, LV_SYMBOL_BLUETOOTH "  Bluetooth: host connected");
+        lv_obj_set_style_text_color(s_lbl_bt_status, lv_color_hex(0x66DD88), LV_PART_MAIN);
+    } else {
+        lv_label_set_text(s_lbl_bt_status, LV_SYMBOL_BLUETOOTH "  Bluetooth: advertising");
+        lv_obj_set_style_text_color(s_lbl_bt_status, lv_color_hex(0x8888AA), LV_PART_MAIN);
+    }
+}
+
 static void refresh_status_texts(void) {
     if (!s_lbl_net_body) return;
+    refresh_bt_status();
 
     if (s_lbl_vault_btn) {
         lv_label_set_text(s_lbl_vault_btn,
@@ -629,6 +645,43 @@ static void unlock_back_cb(lv_event_t* e) {
 // Numbers in blue: on a small panel 0/O and 1/l/I are easy to confuse, so every
 // run of digits is wrapped in an LVGL recolour command.
 #define PW_DIGIT_RGB "3BA9FF"
+// Arrow action: username, TAB, password - typed into whatever host is paired.
+static void type_credential(int idx) {
+    s_last_touch = millis();
+
+    const vault_entry_t* en = vault_get(idx);
+    if (!en) return;
+
+    if (!ble_kbd_is_connected()) {
+        if (s_lbl_status) {
+            lv_label_set_text(s_lbl_status,
+                "Bluetooth: no host connected - pair 'CYD-Vault-KB' first");
+        }
+        Serial.println("[UI] type requested but no BT host is connected");
+        return;
+    }
+
+    if (ble_kbd_type_credentials(en->user, en->pass)) {
+        if (s_lbl_status) {
+            lv_label_set_text_fmt(s_lbl_status, "typing '%s' over Bluetooth", en->name);
+        }
+    } else if (s_lbl_status) {
+        lv_label_set_text(s_lbl_status, "Bluetooth busy, try again");
+    }
+}
+
+// the arrow on the detail screen types the entry currently shown
+static void detail_type_cb(lv_event_t* e) {
+    (void)e;
+    if (s_detail_i >= 0) type_credential(s_detail_i);
+}
+
+// the arrow on a list row types that row
+static void list_type_cb(lv_event_t* e) {
+    lv_event_stop_bubbling(e);          // do not also open the row
+    type_credential((int)(intptr_t)lv_event_get_user_data(e));
+}
+
 static void set_password_label(lv_obj_t* lbl, const char* pass) {
     if (!lbl) return;
     lv_label_set_recolor(lbl, true);
@@ -671,6 +724,26 @@ static void refresh_list(void) {
         lv_obj_t* b = lv_list_add_btn(s_list, LV_SYMBOL_KEYBOARD, line);
         lv_obj_set_style_text_font(b, &lv_font_montserrat_12, LV_PART_MAIN);
         lv_obj_add_event_cb(b, list_item_cb, LV_EVENT_CLICKED, (void*)(intptr_t)i);
+
+        // keep the text clear of the arrow, then add the arrow itself
+        lv_obj_t* txt = lv_obj_get_child(b, 1);
+        if (txt) {
+            lv_obj_set_width(txt, SCR_W - 104);
+            lv_label_set_long_mode(txt, LV_LABEL_LONG_DOT);
+        }
+        lv_obj_t* arrow = lv_btn_create(b);
+        lv_obj_remove_style_all(arrow);
+        lv_obj_set_size(arrow, 30, 24);
+        lv_obj_align(arrow, LV_ALIGN_RIGHT_MID, -2, 0);
+        lv_obj_set_style_bg_color(arrow, lv_color_hex(0x16321F), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(arrow, LV_OPA_COVER, LV_PART_MAIN);
+        lv_obj_set_style_radius(arrow, 4, LV_PART_MAIN);
+        lv_obj_t* ai = lv_label_create(arrow);
+        lv_label_set_text(ai, LV_SYMBOL_RIGHT);
+        lv_obj_set_style_text_color(ai, lv_color_hex(0x66DD88), LV_PART_MAIN);
+        lv_obj_set_style_text_font(ai, &lv_font_montserrat_12, LV_PART_MAIN);
+        lv_obj_center(ai);
+        lv_obj_add_event_cb(arrow, list_type_cb, LV_EVENT_CLICKED, (void*)(intptr_t)i);
     }
 }
 
@@ -845,6 +918,12 @@ static void build_status(void) {
     mk_button(s_scr_status, LV_SYMBOL_WIFI "  WiFi setup", 164, SCR_H - 76, 148, 32,
               wifi_setup_cb, 0x00E5FF);
 
+    s_lbl_bt_status = lv_label_create(s_scr_status);
+    lv_label_set_text(s_lbl_bt_status, "");
+    lv_obj_set_style_text_color(s_lbl_bt_status, lv_color_hex(0x66DD88), LV_PART_MAIN);
+    lv_obj_set_style_text_font(s_lbl_bt_status, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_align(s_lbl_bt_status, LV_ALIGN_BOTTOM_LEFT, 8, -40);
+
     s_lbl_status = lv_label_create(s_scr_status);
     lv_label_set_text(s_lbl_status, "");
     lv_obj_set_width(s_lbl_status, SCR_W - 16);
@@ -970,8 +1049,15 @@ static void build_detail(void) {
     lv_obj_set_style_text_font(l2, &lv_font_montserrat_12, LV_PART_MAIN);
     lv_obj_align(l2, LV_ALIGN_TOP_LEFT, x, y);
 
+    // the arrow types this credential into the paired host
+    lv_obj_t* send = mk_button(s_scr_detail, LV_SYMBOL_RIGHT, SCR_W - 44, y - 2, 36, 26,
+                               detail_type_cb, 0x66DD88);
+    if (lv_obj_get_child(send, 0)) {
+        lv_obj_set_style_text_font(lv_obj_get_child(send, 0), &lv_font_montserrat_12, LV_PART_MAIN);
+    }
+
     s_lbl_d_pass = lv_label_create(s_scr_detail);
-    lv_obj_set_width(s_lbl_d_pass, SCR_W - 20);
+    lv_obj_set_width(s_lbl_d_pass, SCR_W - 20 - 44);
     lv_label_set_long_mode(s_lbl_d_pass, LV_LABEL_LONG_DOT);
     lv_obj_set_style_text_color(s_lbl_d_pass, lv_color_hex(0xE8E8F0), LV_PART_MAIN);
     lv_obj_set_style_text_font(s_lbl_d_pass, &lv_font_montserrat_14, LV_PART_MAIN);
@@ -1589,6 +1675,17 @@ void setup(void) {
     s_last_touch = millis();
     Serial.println("[UI] ready");
 
+    // BLE HID keyboard: named after the access point so the paired host shows a
+    // familiar name ("CYD-Vault-F0A4"). Started before WiFi so it is discoverable
+    // even when no network is reachable.
+    {
+        char bt_name[24];
+        const char* ap = wifi_ap_ssid();
+        if (ap && strlen(ap) > 4 && strlen(ap) <= 20) snprintf(bt_name, sizeof(bt_name), "%s", ap);
+        else                                            snprintf(bt_name, sizeof(bt_name), "CYD-Vault-KB");
+        ble_kbd_begin(bt_name);
+    }
+
     // associate on core 0: three attempts can take 20+ s, which must not freeze LVGL
     xTaskCreatePinnedToCore([](void*) {
         wifi_begin();
@@ -1601,6 +1698,13 @@ void loop(void) {
     lv_timer_handler();
     wifi_loop();
     web_ui_loop();
+
+    // refresh the Bluetooth state line twice a second, only while it is on screen
+    static uint32_t bt_tick = 0;
+    if (lv_scr_act() == s_scr_status && millis() - bt_tick > 500) {
+        bt_tick = millis();
+        refresh_bt_status();
+    }
 
     // scan for networks (blocking, so it runs here with the result applied after)
     if (s_scan_request && !s_wifi_job_busy) {

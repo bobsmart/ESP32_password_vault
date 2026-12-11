@@ -34,6 +34,37 @@ or at `http://192.168.4.1/` in AP mode. Nothing to install; it works from a phon
 | `/lock` | lock the vault and drop the browser session |
 | `/wifi` | network mode toggle (stay an AP / rejoin the saved network), scan and join, rename/re-key the access point, forget the saved network |
 
+### Bluetooth keyboard (type a credential into another device)
+
+The CYD also advertises itself as a **BLE HID keyboard** named after its access point
+(`CYD-Vault-F0A4`), so a stored credential can be typed into a phone, tablet, TV or laptop
+login box without retyping it.
+
+- every row in the entry list carries a green **➤** arrow, and the detail screen has one next to
+  the password: both send **username → TAB → password** as keystrokes
+- the status screen shows `Bluetooth: advertising` / `host connected`
+- pair from the host once; bonding + LE Secure Connections are used, so it reconnects by itself
+- typing runs on its own task (`btkbd`), so the radio never stalls the touch UI
+- the password is sent as keystrokes, so the receiving device sees it — only pair hosts you trust
+
+Implemented directly on **NimBLE-Arduino** (`src/ble_kbd.cpp`) rather than the older
+`ESP32-BLE-Keyboard` library, which does not build against arduino-esp32 3.x; NimBLE also needs
+roughly a third of the RAM, which matters beside WiFi and the vault. The HID service is
+`0x1812` with HID Information, Report Map, Control Point, Protocol Mode and an input report
+(`0x2A4D`, notify) plus its Report Reference descriptor.
+
+Two host tests guard the parts that are painful to debug on hardware:
+
+```bash
+# ASCII -> HID usage mapping against an independently written US layout table
+g++ -std=gnu++17 -fsanitize=address,undefined -Iinclude \
+    test/host/hid_map_test.cpp src/hid_map.cpp -o /tmp/hm && /tmp/hm     # 202 checks
+
+# the report descriptor must describe exactly the 8-byte report we send
+g++ -std=gnu++17 -fsanitize=address,undefined -Iinclude \
+    test/host/hid_report_map_test.cpp -o /tmp/rm && /tmp/rm             # 64 bits, closed collection
+```
+
 ### Reading a password off the panel
 
 On a 320×240 panel `0/O`, `1/l/I`, `5/S` and `2/Z` are easy to misread, so in the detail view
