@@ -14,7 +14,9 @@
    (CYD has NO PSRAM — keep this small)
  *=========================*/
 #define LV_MEM_CUSTOM 0
-#define LV_MEM_SIZE (44U * 1024U)
+/* 44 KB was comfortable but stole 12 KB of a heap that the WiFi stack needs:
+   32 KB still renders every screen in this UI. */
+#define LV_MEM_SIZE (32U * 1024U)
 #define LV_MEM_ATTR
 
 /*====================

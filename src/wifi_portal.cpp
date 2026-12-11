@@ -103,6 +103,21 @@ static void credentials_save(const char* ssid, const char* pass) {
 static void portal_start(void) {
     if (s_ap_up) return;
 
+    // Starting an access point with almost no heap left does not fail gracefully:
+    // the driver dereferences a NULL in ieee80211_hostap_attach and panics. Check
+    // first, and stay offline (the UI still reports it) instead of rebooting.
+    uint32_t heap = ESP.getFreeHeap();
+    if (heap < 30000) {
+        s_ap_up = false;
+        s_state = WIFI_STATE_FAILED;
+        strncpy(s_status, "no memory for the setup AP", sizeof(s_status) - 1);
+        Serial.printf("[WIFI] only %u bytes free - not starting the setup AP\n",
+                      (unsigned)heap);
+        return;
+    }
+
+    Serial.printf("[WIFI] starting the setup AP (heap %u)\n", (unsigned)heap);
+
     WiFi.persistent(false);
     WiFi.mode(WIFI_AP);
     bool ok = WiFi.softAP(s_ap_ssid, s_ap_pass);
@@ -137,12 +152,20 @@ static bool sta_connect(uint32_t timeout_ms) {
     uint32_t per = timeout_ms / attempts;
 
     for (int a = 1; a <= attempts; a++) {
-        // A full radio reset helps when the driver is half-associated, but each
-        // deinit/init cycle allocates the WiFi task again. Do it only from the
-        // second attempt, and never when heap is tight (that produced
-        // "create wifi task: failed to create task").
-        bool need_reset = (a > 1) || (WiFi.getMode() != WIFI_STA);
-        if (need_reset && ESP.getFreeHeap() > 40000) {
+        // The station interface MUST be selected before begin(), whatever the heap
+        // looks like: skipping this left the driver uninitialised and every attempt
+        // failed with status 4 (WL_CONNECT_FAILED).
+        if (WiFi.getMode() != WIFI_STA) {
+            Serial.printf("[WIFI] selecting STA mode (heap before %u)\n",
+                          (unsigned)ESP.getFreeHeap());
+            WiFi.mode(WIFI_STA);
+            delay(200);
+            Serial.printf("[WIFI] STA mode up (heap after %u)\n",
+                          (unsigned)ESP.getFreeHeap());
+        } else if (a > 1 && ESP.getFreeHeap() > 40000) {
+            // A full radio reset helps when the driver is half-associated, but each
+            // deinit/init cycle allocates the WiFi task again, so only when the heap
+            // can afford it.
             WiFi.mode(WIFI_OFF);
             delay(400);
             WiFi.mode(WIFI_STA);
@@ -187,6 +210,9 @@ static bool sta_connect(uint32_t timeout_ms) {
 void wifi_begin(void) {
     ap_credentials_load_or_create();
     credentials_load();
+
+    Serial.printf("[WIFI] begin: heap %u, mode %d\n",
+                  (unsigned)ESP.getFreeHeap(), (int)WiFi.getMode());
 
     if (s_ap_only) {
         Serial.println("[WIFI] AP-only mode is set, skipping the station connection");

@@ -369,7 +369,12 @@ uint32_t vault_idle_ms(void) {
 void vault_lock(void) {
     wipe(s_enc_key, sizeof(s_enc_key));
     wipe(s_mac_key, sizeof(s_mac_key));
-    if (s_entries) wipe(s_entries, VAULT_MAX_ENTRIES * sizeof(vault_entry_t));
+    if (s_entries) {
+        // 16 KB back for the radios while the vault is locked
+        wipe(s_entries, VAULT_MAX_ENTRIES * sizeof(vault_entry_t));
+        free(s_entries);
+        s_entries = nullptr;
+    }
     s_count = 0;
     s_unlocked = false;
     Serial.println("[VAULT] locked");

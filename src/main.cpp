@@ -721,6 +721,7 @@ static void unlock_back_cb(lv_event_t* e) {
     if (s_ta_confirm) lv_textarea_set_text(s_ta_confirm, "");
     if (radio_is_wifi()) {
         web_ui_begin();      // management UI on port 80, both AP and station mode
+        mem_log("after web_ui_begin");
     }
 
     refresh_status_texts();
@@ -1712,6 +1713,13 @@ static void build_wifi(void) {
 // -----------------------------------------------------------------------------
 // setup / loop
 // -----------------------------------------------------------------------------
+// Heap accounting at boot: the WiFi stack needs ~90 KB in one go, so it helps to
+// see which stage is holding what.
+static void mem_log(const char* tag) {
+    Serial.printf("[MEM] %-24s free %6u  largest %6u\n", tag,
+                  (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
+}
+
 static void lvgl_init(void) {
     tft.init();
     tft.setRotation(LCD_ROTATION);
@@ -1722,10 +1730,13 @@ static void lvgl_init(void) {
 
     // LV_TICK_CUSTOM uses millis() (see lv_conf.h), so no tick task is needed
 
-    lv_color_t* b1 = (lv_color_t*)heap_caps_malloc(SCR_W * 20 * sizeof(lv_color_t), MALLOC_CAP_DMA);
-    lv_color_t* b2 = (lv_color_t*)heap_caps_malloc(SCR_W * 20 * sizeof(lv_color_t), MALLOC_CAP_DMA);
+    // 10 lines per buffer instead of 20: the WiFi stack needs ~90 KB when it comes
+    // up, so every KB held here is a KB the join cannot use. 6.4 KB per buffer
+    // still flushes in 10-line stripes, which is fine over SPI at 55 MHz.
+    lv_color_t* b1 = (lv_color_t*)heap_caps_malloc(SCR_W * 10 * sizeof(lv_color_t), MALLOC_CAP_DMA);
+    lv_color_t* b2 = (lv_color_t*)heap_caps_malloc(SCR_W * 10 * sizeof(lv_color_t), MALLOC_CAP_DMA);
     static lv_disp_draw_buf_t draw_buf;
-    lv_disp_draw_buf_init(&draw_buf, b1, b2, SCR_W * 20);
+    lv_disp_draw_buf_init(&draw_buf, b1, b2, SCR_W * 10);
 
     static lv_disp_drv_t disp_drv;
     lv_disp_drv_init(&disp_drv);
@@ -1750,6 +1761,7 @@ void setup(void) {
 
     // which radio this boot uses: WiFi (web UI) or Bluetooth (HID keyboard)
     radio_load();
+    mem_log("boot");
 
     // ---- storage ----
     // Display and touch buses are owned by LovyanGFX, so bring it up first and let
@@ -1759,10 +1771,12 @@ void setup(void) {
     // ---- UI ----
     touch_soft_begin();      // before the SD card takes VSPI
     lvgl_init();
+    mem_log("after lvgl_init");
 
     if (!vault_storage_begin()) {
         Serial.println("[BOOT] no SD card: the vault is unavailable until one is inserted");
     }
+    mem_log("after SD mount");
 
     build_status();
     build_unlock();
@@ -1779,6 +1793,7 @@ void setup(void) {
 
     s_last_touch = millis();
     Serial.println("[UI] ready");
+    mem_log("after screens");
 
     // Exactly one radio: BLE and WiFi share the radio and the heap on the ESP32,
     // so only the mode stored in NVS is started (see include/radio.h).
