@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <string>
 
 #include "vault_port.h"
 
@@ -23,6 +24,32 @@ static int g_checks = 0;
         printf("  FAIL %s:%d  \"%s\" != \"%s\"\n", __FILE__, __LINE__, (a), (b)); \
     } \
 } while (0)
+
+// Mirrors lv_txt.c::_lv_txt_is_cmd() so the test can prove that the markup we
+// generate is understood by LVGL's parser: command characters disappear, text
+// between "#RRGGBB " and the closing "#" is coloured, and "##" yields one '#'.
+static void render_recolor(const char* txt, std::string* visible, std::string* colour) {
+    int state = 0;          // 0 wait, 1 parameter, 2 in command
+    bool coloured = false;
+
+    for (const char* c = txt; *c; c++) {
+        bool is_cmd = false;
+
+        if (*c == '#') {
+            if (state == 0)      { state = 1; is_cmd = true; }
+            else if (state == 1) { state = 0; is_cmd = false; }      // escaped '#'
+            else if (state == 2) { state = 0; is_cmd = true; coloured = false; }
+        }
+        if (state == 1) {
+            if (*c == ' ') { state = 2; coloured = true; }
+            is_cmd = true;
+        }
+
+        if (is_cmd) continue;
+        visible->push_back(*c);
+        colour->push_back(coloured ? 'b' : 'd');
+    }
+}
 
 static vault_entry_t g_e[16];
 
@@ -184,6 +211,67 @@ int main(void) {
         CHECK(row[0] == ' ' && row[1] == ' ' && row[2] == '{');
         CHECK(row[len - 1] == '}');
         CHECK(strstr(row, "\"name\":\"N,a\"") != NULL);
+    }
+
+    group("password recolour: digits wrapped, '#' escaped");
+    {
+        char o[512];
+        int len = vport_recolor_digits("abc123def", "3BA9FF", o, sizeof(o));
+        CHECK(len == (int)strlen(o));
+        CHECK_STR(o, "abc#3BA9FF 123#def");
+
+        CHECK(vport_recolor_digits("123456", "3BA9FF", o, sizeof(o)) > 0);
+        CHECK_STR(o, "#3BA9FF 123456#");
+
+        CHECK(vport_recolor_digits("no digits", "3BA9FF", o, sizeof(o)) > 0);
+        CHECK_STR(o, "no digits");
+
+        // two runs separated by a letter
+        CHECK(vport_recolor_digits("a1b2", "3BA9FF", o, sizeof(o)) > 0);
+        CHECK_STR(o, "a#3BA9FF 1#b#3BA9FF 2#");
+
+        // literal '#' must be doubled, never mistaken for a colour command
+        CHECK(vport_recolor_digits("p#ss7", "3BA9FF", o, sizeof(o)) > 0);
+        CHECK_STR(o, "p##ss#3BA9FF 7#");
+
+        CHECK(vport_recolor_digits("", "3BA9FF", o, sizeof(o)) == 0);
+        CHECK_STR(o, "");
+        CHECK(vport_recolor_digits(NULL, "3BA9FF", o, sizeof(o)) == 0);
+
+        // a full-width password still fits in the panel-sized buffer main.cpp uses
+        char pw[VAULT_PASS_LEN];
+        memset(pw, '9', sizeof(pw) - 1);
+        pw[sizeof(pw) - 1] = '\0';
+        char big[VAULT_PASS_LEN * 12];
+        CHECK(vport_recolor_digits(pw, "3BA9FF", big, sizeof(big)) > 0);
+
+        char tight[16];
+        CHECK(vport_recolor_digits("aaaaaa1111", "3BA9FF", tight, sizeof(tight)) == -1);
+    }
+
+    group("password recolour: renders back to the same text");
+    {
+        char o[512];
+        const char* samples[] = {
+            "abc123def", "123456", "no digits", "a1b2", "p#ss7",
+            "P4ssw0rd!#2024", "1a2b3c4d5e6f", "####", "a#1#b", "x9"
+        };
+
+        for (size_t k = 0; k < sizeof(samples) / sizeof(samples[0]); k++) {
+            int len = vport_recolor_digits(samples[k], "3BA9FF", o, sizeof(o));
+            CHECK(len > 0);
+
+            std::string vis, col;
+            render_recolor(o, &vis, &col);
+
+            CHECK(vis == samples[k]);                       // nothing lost or added
+            CHECK(vis.size() == col.size());
+
+            for (size_t i = 0; i < vis.size(); i++) {       // digits are the only blue text
+                bool digit = vis[i] >= '0' && vis[i] <= '9';
+                CHECK(col[i] == (digit ? 'b' : 'd'));
+            }
+        }
     }
 
     group("writers: buffer too small");

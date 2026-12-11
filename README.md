@@ -34,6 +34,21 @@ or at `http://192.168.4.1/` in AP mode. Nothing to install; it works from a phon
 | `/lock` | lock the vault and drop the browser session |
 | `/wifi` | network mode toggle (stay an AP / rejoin the saved network), scan and join, rename/re-key the access point, forget the saved network |
 
+### Reading a password off the panel
+
+On a 320×240 panel `0/O`, `1/l/I`, `5/S` and `2/Z` are easy to misread, so in the detail view
+**every run of digits is drawn in blue** (`#3BA9FF`) while letters keep the normal colour:
+
+```
+  P4ssw0rd!#2024      ->  P 4ssw 0rd!# 2024
+                          ‾ in blue    ‾‾‾‾ in blue
+```
+
+`vport_recolor_digits()` builds LVGL recolour markup (`#RRGGBB text#`), doubling any literal `#`
+so a password containing it cannot inject a colour command. The web editor shows the same key
+next to the field. The host test feeds the generated markup back through a port of LVGL's own
+`_lv_txt_is_cmd()` state machine to prove the visible text is identical and only digits are blue.
+
 ### Import / export
 
 `/import` (linked from the vault page and from settings) moves entries in and out of the vault:

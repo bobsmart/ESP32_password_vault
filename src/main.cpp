@@ -26,6 +26,7 @@
 #include "wifi_portal.h"
 #include "web_ui.h"
 #include "touch_soft.h"
+#include "vault_port.h"
 
 // -----------------------------------------------------------------------------
 // Display / LVGL plumbing
@@ -625,6 +626,21 @@ static void unlock_back_cb(lv_event_t* e) {
 // -----------------------------------------------------------------------------
 // Entry list
 // -----------------------------------------------------------------------------
+// Numbers in blue: on a small panel 0/O and 1/l/I are easy to confuse, so every
+// run of digits is wrapped in an LVGL recolour command.
+#define PW_DIGIT_RGB "3BA9FF"
+static void set_password_label(lv_obj_t* lbl, const char* pass) {
+    if (!lbl) return;
+    lv_label_set_recolor(lbl, true);
+
+    static char buf[VAULT_PASS_LEN * 12];
+    if (vport_recolor_digits(pass, PW_DIGIT_RGB, buf, sizeof(buf)) < 0) {
+        lv_label_set_text(lbl, pass);          // extremely unlikely: fall back to plain
+        return;
+    }
+    lv_label_set_text(lbl, buf);
+}
+
 static void detail_open(int idx);
 
 static void list_item_cb(lv_event_t* e) {
@@ -694,7 +710,8 @@ static void detail_render(void) {
     lv_label_set_text(s_lbl_d_name, en->name);
     lv_label_set_text(s_lbl_d_user, en->user[0] ? en->user : "-");
     lv_label_set_text(s_lbl_d_note, en->note[0] ? en->note : "-");
-    lv_label_set_text(s_lbl_d_pass, s_detail_show ? en->pass : "••••••••");
+    if (s_detail_show) set_password_label(s_lbl_d_pass, en->pass);
+    else               lv_label_set_text(s_lbl_d_pass, "••••••••");
 }
 
 static void detail_open(int idx) {

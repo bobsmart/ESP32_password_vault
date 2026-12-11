@@ -31,6 +31,12 @@ extern "C" {
 int vport_parse_csv(const char* text, vault_entry_t* out, int max);
 int vport_parse_json(const char* text, vault_entry_t* out, int max);
 
+// Build an LVGL "recolor" string for a password: every run of digits is wrapped
+// in #RRGGBB ...# so numbers cannot be mistaken for letters, and a literal '#'
+// is doubled (LVGL's escape for its own command character).
+// Returns the number of bytes written, or -1 when the buffer is too small.
+int vport_recolor_digits(const char* in, const char* rgb, char* out, size_t out_size);
+
 // Does this look like JSON rather than CSV?
 bool vport_looks_like_json(const char* text);
 

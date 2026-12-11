@@ -110,6 +110,7 @@ static String head(const String& title) {
            "padding:12px;margin:0 0 10px}"
            ".row{display:flex;justify-content:space-between;gap:10px;align-items:baseline}"
            ".name{font-weight:600}"
+           ".num{color:#3ba9ff;font-weight:600}"
            ".user{color:#8888aa;font-size:.9rem;word-break:break-all}"
            ".actions{display:flex;gap:8px;margin-top:8px;flex-wrap:wrap}"
            "input,textarea{width:100%;box-sizing:border-box;padding:11px;margin:5px 0;"
@@ -128,6 +129,21 @@ static String head(const String& title) {
            "label{color:#8888aa;font-size:.85rem}"
            "</style></head><body>");
     return h;
+}
+
+// digits in blue, matching the panel (HTML-escaped)
+static String digits_blue(const char* s) {
+    String out;
+    bool run = false;
+    for (const char* p = s; p && *p; p++) {
+        bool digit = (*p >= '0' && *p <= '9');
+        if (digit && !run) { out += F("<span class='num'>"); run = true; }
+        else if (!digit && run) { out += F("</span>"); run = false; }
+        char c[2] = { *p, 0 };
+        out += esc(c);
+    }
+    if (run) out += F("</span>");
+    return out;
 }
 
 static String nav(bool session) {
@@ -256,6 +272,14 @@ static void page_form(int idx) {
            "<input type='checkbox' style='width:auto' onchange=\""
            "document.getElementById('pw').type=this.checked?'text':'password'\"> show password"
            "</label>");
+
+    if (editing && e->pass[0]) {
+        // the same colour key as the panel: digits are blue
+        p += F("<div class='card'><div class='row'><div class='name'>Password</div>"
+               "<div class='user'>digits in blue</div></div><code>");
+        p += digits_blue(e->pass);
+        p += F("</code></div>");
+    }
 
     p += F("<label>Notes</label><textarea name='note'>");
     p += editing ? esc(e->note) : "";

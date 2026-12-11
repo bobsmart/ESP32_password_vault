@@ -311,6 +311,50 @@ int vport_parse_json(const char* text, vault_entry_t* out, int max) {
     return rows;
 }
 
+int vport_recolor_digits(const char* in, const char* rgb, char* out, size_t out_size) {
+    if (!out || out_size < 8) return -1;
+    if (!rgb || strlen(rgb) != 6) rgb = "3BA9FF";
+
+    const char* p = in ? in : "";
+    char* o = out;
+    char* end = out + out_size - 1;
+    bool in_run = false;
+
+    while (*p) {
+        bool digit = (*p >= '0' && *p <= '9');
+
+        if (digit && !in_run) {                 // open a blue run
+            o = append_c(o, end, '#');
+            if (!o) return -1;
+            o = append(o, end, rgb, 6);
+            if (!o) return -1;
+            o = append_c(o, end, ' ');          // LVGL needs the space after the colour
+            if (!o) return -1;
+            in_run = true;
+        } else if (!digit && in_run) {          // close the run
+            o = append_c(o, end, '#');
+            if (!o) return -1;
+            in_run = false;
+        }
+
+        if (*p == '#') {                        // escape LVGL's command character
+            o = append(o, end, "##", 2);
+        } else {
+            o = append_c(o, end, *p);
+        }
+        if (!o) return -1;
+        p++;
+    }
+
+    if (in_run) {                               // close a trailing run
+        o = append_c(o, end, '#');
+        if (!o) return -1;
+    }
+
+    *o = '\0';
+    return (int)(o - out);
+}
+
 bool vport_looks_like_json(const char* text) {
     if (!text) return false;
     const char* p = skip_ws(text);
