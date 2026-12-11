@@ -74,22 +74,10 @@ public:
         }
 
         {
-            auto cfg = _touch.config();
-            cfg.x_min      = 300;    // XPT2046 raw range — tune with the on-screen test
-            cfg.x_max      = 3900;
-            cfg.y_min      = 200;
-            cfg.y_max      = 3700;
-            cfg.pin_int    = TOUCH_PIN_IRQ;
-            cfg.bus_shared = false;
-            cfg.offset_rotation = 0;
-            cfg.spi_host   = TOUCH_SPI_HOST;
-            cfg.freq       = TOUCH_SPI_FREQ;
-            cfg.pin_sclk   = TOUCH_PIN_SCLK;
-            cfg.pin_mosi   = TOUCH_PIN_MOSI;
-            cfg.pin_miso   = TOUCH_PIN_MISO;
-            cfg.pin_cs     = TOUCH_PIN_CS;
-            _touch.config(cfg);
-            _panel.setTouch(&_touch);
+            // The XPT2046 is NOT attached to LovyanGFX: it is read over software
+            // SPI (include/touch_soft.h) so that VSPI stays free for the SD card.
+            // Attaching it here would take VSPI and break touch as soon as a card
+            // is mounted.
         }
 
         setPanel(&_panel);

@@ -25,6 +25,7 @@
 #include "vault.h"
 #include "wifi_portal.h"
 #include "web_ui.h"
+#include "touch_soft.h"
 
 // -----------------------------------------------------------------------------
 // Display / LVGL plumbing
@@ -54,16 +55,8 @@ static void touch_read_cb(lv_indev_drv_t* drv, lv_indev_data_t* data) {
     (void)drv;
     uint16_t x, y;
 
-    if (tft.getTouch(&x, &y)) {
-#if TOUCH_MIRROR_X
-        x = (uint16_t)(SCR_W - 1 - x);
-#endif
-#if TOUCH_MIRROR_Y
-        y = (uint16_t)(SCR_H - 1 - y);
-#endif
-        if (x >= SCR_W) x = SCR_W - 1;
-        if (y >= SCR_H) y = SCR_H - 1;
-
+    // software SPI: the hardware VSPI bus belongs to the SD card
+    if (touch_soft_read(&x, &y)) {
         data->state   = LV_INDEV_STATE_PR;
         data->point.x = x;
         data->point.y = y;
@@ -1294,6 +1287,7 @@ void setup(void) {
 
 
     // ---- UI ----
+    touch_soft_begin();      // before the SD card takes VSPI
     lvgl_init();
 
     if (!vault_storage_begin()) {

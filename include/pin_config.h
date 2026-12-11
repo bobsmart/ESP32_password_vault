@@ -33,12 +33,15 @@
 //   0 = portrait (240x320), 1 = 90° CW, 2 = 180°, 3 = 270° CW (= 90° CCW)
 #define LCD_ROTATION     3           // landscape, rotated 90° counter-clockwise
 
-// XPT2046 axis correction, applied AFTER LovyanGFX's rotation/affine mapping.
-// In landscape-CCW (rotation 3) the driver swaps the axes and then mirrors X,
-// which leaves this panel's X mirrored (press right -> registers left).
-// Flip these if touch lands mirrored after changing LCD_ROTATION.
-#define TOUCH_MIRROR_X   1
-#define TOUCH_MIRROR_Y   0
+// The touch panel is driven with SOFTWARE SPI (src/touch_soft.cpp): on this board
+// the display uses HSPI and both the touch controller and the microSD card sit on
+// VSPI with different pins, so mounting the card kills a hardware-SPI touch panel.
+// Raw 12-bit window of this panel, and how it maps onto the landscape canvas:
+#define TOUCH_RAW_MIN    200
+#define TOUCH_RAW_MAX   3900
+#define TOUCH_SWAP_XY    0    // screen X derives from the raw Y axis (rotation 3)
+#define TOUCH_INVERT_X   1    // this panel's X runs the other way
+#define TOUCH_INVERT_Y   0
 
 // --- Audio amplifier enable ---
 // Most ESP32-2432S028R boards have the SC8002B/LTK8002D amp permanently on and

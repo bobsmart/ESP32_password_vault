@@ -13,7 +13,7 @@ an on-screen SSID/password so it can be configured from a phone.
 | :--- | :--- |
 | SoC | ESP32-WROOM-32, 4 MB flash, **no PSRAM** |
 | Display | 2.8" 240×320 ILI9341-class, HSPI 55 MHz, BGR, inversion off, used **landscape 320×240** (`LCD_ROTATION 3`) |
-| Touch | XPT2046 resistive, separate SPI bus |
+| Touch | XPT2046 resistive, driven over **software SPI** (see below) |
 | Storage | microSD on SPI — CS 5, MOSI 23, MISO 19, SCLK 18 |
 | Extras | RGB LED (4/16/17), LDR (34) |
 
@@ -41,6 +41,28 @@ while you are editing.
 > **Transport warning:** the page is plain HTTP. On a shared network the master password crosses
 > the air unencrypted — use the access-point mode or the touchscreen for that. This is a LAN
 > appliance, not an internet service; do not port-forward it.
+
+## Why the touch panel is bit-banged
+
+On this board the display sits on **HSPI** and the touch controller on **VSPI** — and the microSD
+card is on **VSPI too**, on different pins (18/19/23 vs 25/32/39). One SPI peripheral cannot hold
+two pin sets at once, so the moment the card is mounted on VSPI the touch panel stops answering.
+
+The documented workaround (Random Nerd Tutorials covers exactly this for the CYD) is software SPI
+for the touch panel, leaving VSPI entirely to the card. `src/touch_soft.cpp` does that: two 12-bit
+conversions per poll, bit-banged on GPIO 25/32/39/33, requiring two agreeing samples so noise
+does not register as a press.
+
+Calibration lives in `include/pin_config.h`:
+
+| Knob | Meaning |
+| :--- | :--- |
+| `TOUCH_RAW_MIN` / `TOUCH_RAW_MAX` | raw 12-bit window mapped onto the canvas |
+| `TOUCH_SWAP_XY` | take screen X from the raw Y axis (landscape) |
+| `TOUCH_INVERT_X` / `TOUCH_INVERT_Y` | flip an axis if it lands mirrored |
+
+The first press after boot logs its raw values (`[TOUCH] first press: raw x=… y=…`), which is what
+you tune those four numbers against.
 
 ## Security design
 

@@ -240,13 +240,18 @@ static void page_form(int idx) {
 }
 
 static void handle_root(void) {
-    if (!session_ok()) { page_unlock(NULL); return; }
+    bool ok = session_ok();
+    Serial.printf("[WEB] GET / session=%s unlocked=%s\n",
+                  ok ? "ok" : "none", vault_is_unlocked() ? "yes" : "no");
+    if (!ok) { page_unlock(NULL); return; }
     page_list();
 }
 
 static void handle_unlock(void) {
     String pass = s_srv.arg("pass");
+    Serial.printf("[WEB] POST /unlock, password %u chars\n", (unsigned)pass.length());
     if (vault_unlock(pass.c_str())) {
+        Serial.printf("[WEB] unlock ok, issuing a session cookie\n");
         session_start();
         String cookie = "vs=" + String(s_token) + "; Path=/; HttpOnly; SameSite=Lax";
         s_srv.sendHeader("Set-Cookie", cookie);
@@ -290,14 +295,20 @@ static void handle_new(void) {
 }
 
 static void handle_edit(void) {
-    if (!session_ok()) { redirect("/"); return; }
+    bool ok = session_ok();
+    Serial.printf("[WEB] GET /edit?id=%s session=%s\n",
+                  s_srv.arg("id").c_str(), ok ? "ok" : "none");
+    if (!ok) { redirect("/"); return; }
     int idx = s_srv.arg("id").toInt();
     if (!vault_get(idx)) { redirect("/"); return; }
     page_form(idx);
 }
 
 static void handle_save(void) {
-    if (!session_ok()) { redirect("/"); return; }
+    bool ok = session_ok();
+    Serial.printf("[WEB] POST /save session=%s id=%s name='%s'\n",
+                  ok ? "ok" : "none", s_srv.arg("id").c_str(), s_srv.arg("name").c_str());
+    if (!ok) { redirect("/"); return; }
 
     String name = s_srv.arg("name");
     String user = s_srv.arg("user");
