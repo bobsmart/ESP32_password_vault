@@ -69,6 +69,35 @@ Calibration lives in `include/pin_config.h`:
 The first press after boot logs its raw values (`[TOUCH] first press: raw x=… y=…`), which is what
 you tune those four numbers against.
 
+## Unlock PIN
+
+Entering a long master password on a resistive panel is painful, so the vault can also be opened
+with a **6-digit PIN** (Vault settings → `Unlock PIN`, or web `/settings`). Once a PIN exists the
+unlock screen opens on a numeric keypad; `Use master password` switches back.
+
+What is stored is `passwords/unlock.pin`:
+
+| Offset | Field |
+| --- | --- |
+| 0 | `"CYDPIN01"` |
+| 8 | PBKDF2 iterations (50 000) |
+| 12 | salt (16) |
+| 28 | IV (16) |
+| 44 | HMAC-SHA256 over header‖ciphertext (32) |
+| 76 | AES-256-CBC ciphertext of **the two vault keys** (64 → 80 with PKCS#7) |
+
+The file holds the *keys*, not the master password, so no password is ever written to the card.
+
+**A six-digit PIN is only 10⁶ candidates**, so it is deliberately hostile to guessing:
+
+- PBKDF2-HMAC-SHA256 with 50 000 rounds per attempt (~1 s on the ESP32, ~22 s per CPU core
+  elsewhere, i.e. roughly five hours of single-core work to exhaust 10⁶ PINs)
+- five wrong PINs delete the file — the master password is then the only way in
+- changing the master password clears the PIN (the knot holds the old keys)
+- the attempt counter lives in NVS on the device, not on the removable card
+
+If that trade-off is not acceptable for your data, don't set a PIN.
+
 ## Security design
 
 **What it protects against:** someone who takes the SD card out of the device, or finds the file

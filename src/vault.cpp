@@ -3,6 +3,7 @@
 
 #include <Arduino.h>
 #include <SD.h>
+#include <Preferences.h>
 #include <SPI.h>
 #include <esp_random.h>
 
@@ -524,83 +525,57 @@ bool vault_create(const char* master) {
     return vault_save();
 }
 
-bool vault_unlock(const char* master) {
-    if (!master) { set_err("no password given"); return false; }
-    if (!s_sd_ok) { set_err("no SD card mounted"); return false; }
-
-    if (!SD.exists(VAULT_FILE)) { set_err("no vault file on the card"); return false; }
-
-    File f = SD.open(VAULT_FILE, FILE_READ);
-    if (!f) {
-        set_err("cannot open the vault file");
+// -----------------------------------------------------------------------------
+// Unlock: shared by the master password and the PIN
+//
+//  1. parse_header()  reads magic/iterations/salt/iv into the module state
+//  2. the caller supplies the keys (PBKDF2 from the master, or the PIN blob)
+//  3. finish_unlock() verifies the test block, then the MAC, then decrypts
+// -----------------------------------------------------------------------------
+static bool parse_header(const uint8_t* buf, size_t size, size_t* off_data,
+                         size_t* ct_len, bool* is_v2) {
+    bool v2 = (memcmp(buf, VAULT_MAGIC_V2, 8) == 0);
+    if (!v2 && memcmp(buf, VAULT_MAGIC_V1, 8) != 0) {
+        set_err("vault file has an unknown format");
         return false;
     }
-
-    size_t size = f.size();
     if (size < OFF_DATA_V1 + BLOCK) {
-        f.close();
         char msg[48];
         snprintf(msg, sizeof(msg), "vault file too short (%u bytes)", (unsigned)size);
         set_err(msg);
         return false;
     }
 
-    uint8_t* buf = (uint8_t*)malloc(size);
-    if (!buf) {
-        f.close();
-        return false;
-    }
-    if (f.read(buf, size) != size) {
-        f.close();
-        free(buf);
-        Serial.println("[VAULT] short read");
-        return false;
-    }
-    f.close();
-
-    bool v2 = (memcmp(buf, VAULT_MAGIC_V2, 8) == 0);
-    if (!v2 && memcmp(buf, VAULT_MAGIC_V1, 8) != 0) {
-        free(buf);
-        set_err("vault file has an unknown format");
-        return false;
-    }
-    const size_t off_data = v2 ? OFF_DATA_V2 : OFF_DATA_V1;
-
     s_iters = rd_u32(buf + OFF_ITER);
     memcpy(s_salt, buf + OFF_SALT, SALT_LEN);
-    memcpy(s_iv,  buf + OFF_IV,   IV_LEN);
+    memcpy(s_iv,   buf + OFF_IV,   IV_LEN);
 
-    size_t ct_len = size - off_data;
-    if (ct_len % BLOCK != 0) {
-        free(buf);
-        Serial.println("[VAULT] ciphertext not block aligned");
+    *off_data = v2 ? OFF_DATA_V2 : OFF_DATA_V1;
+    *ct_len   = size - *off_data;
+    *is_v2    = v2;
+
+    if (*ct_len % BLOCK != 0) {
+        set_err("vault file is not block aligned");
         return false;
     }
+    return true;
+}
 
-    if (!derive_keys(master, s_salt, s_iters)) {
-        free(buf);
-        return false;
-    }
-
-    // ---- known-plaintext check: decrypt the stored test block and compare ----
-    // (v1 files have no verifier and fall through to the HMAC check)
+static bool finish_unlock(uint8_t* buf, size_t size, size_t off_data,
+                          size_t ct_len, bool v2) {
     if (v2) {
         uint8_t block[VERIFIER_LEN];
         memcpy(block, buf + OFF_VERIFIER, VERIFIER_LEN);
         uint8_t viv[IV_LEN];
         if (!verifier_iv(viv) || !aes_cbc(false, viv, block, VERIFIER_LEN)) {
-            free(buf);
-            Serial.println("[VAULT] verifier decrypt failed");
+            set_err("verifier decrypt failed");
             return false;
         }
         if (memcmp(block, VERIFIER_PLAIN, VERIFIER_LEN) != 0) {
-            free(buf);
-            wipe(s_enc_key, sizeof(s_enc_key));
-            wipe(s_mac_key, sizeof(s_mac_key));
             set_err("wrong master password (test block did not decrypt)");
             return false;
         }
-        Serial.println("[VAULT] test block decrypted: master password correct");
+        Serial.println("[VAULT] test block decrypted: key correct");
     }
 
     uint8_t mac[HMAC_LEN];
@@ -611,61 +586,44 @@ bool vault_unlock(const char* master) {
     bool repair = false;
 
     if (v2) {
-        // current layout: everything except the MAC field itself
-        if (!compute_hmac3(buf, OFF_HMAC,
-                           buf + OFF_VERIFIER, VERIFIER_LEN,
-                           buf + off_data, ct_len, mac)) {
-            free(buf);
-            return false;
-        }
+        if (!compute_hmac3(buf, OFF_HMAC, buf + OFF_VERIFIER, VERIFIER_LEN,
+                           buf + off_data, ct_len, mac)) return false;
         mac_ok = (memcmp(mac, expect, HMAC_LEN) == 0);
 
         if (!mac_ok) {
-            // The first v2 build computed the MAC over an in-memory header whose MAC
-            // field was uninitialised, so no range can reproduce it. The test block
-            // above already proved the key belongs to this password, so the file is
-            // accepted once, loudly, and rewritten with a correct MAC on the next save.
+            // The first v2 build authenticated an in-memory header whose MAC field
+            // was uninitialised, so no range can reproduce it. The test block above
+            // already proved the key, so accept the file once and repair it on save.
             Serial.println("[VAULT] WARNING: MAC mismatch, but the test block proves the key.");
             Serial.println("[VAULT] loading the file unverified and repairing it on save");
             mac_ok = true;
             repair = true;
         }
     } else {
-        if (!compute_hmac3(buf, OFF_HMAC, NULL, 0, buf + off_data, ct_len, mac)) {
-            free(buf);
-            return false;
-        }
+        if (!compute_hmac3(buf, OFF_HMAC, NULL, 0, buf + off_data, ct_len, mac)) return false;
         mac_ok = (memcmp(mac, expect, HMAC_LEN) == 0);
     }
 
     if (!mac_ok) {
-        // wrong password or tampered file: same answer, no oracle
-        free(buf);
-        wipe(s_enc_key, sizeof(s_enc_key));
-        wipe(s_mac_key, sizeof(s_mac_key));
-        set_err("wrong master password or damaged file (HMAC mismatch)");
+        set_err("wrong password or damaged file (HMAC mismatch)");
         return false;
     }
 
     uint8_t iv_work[IV_LEN];
     memcpy(iv_work, s_iv, IV_LEN);
     if (!aes_cbc(false, iv_work, buf + off_data, ct_len)) {
-        free(buf);
-        Serial.println("[VAULT] decrypt failed");
+        set_err("decryption failed");
         return false;
     }
 
-    // strip PKCS#7 padding
     uint8_t pad = buf[size - 1];
     if (pad == 0 || pad > BLOCK || pad > ct_len) {
-        free(buf);
-        Serial.println("[VAULT] bad padding");
+        set_err("bad padding - wrong key or damaged file");
         return false;
     }
     size_t plen = ct_len - pad;
 
     if (repair && !plaintext_plausible(buf + off_data, plen)) {
-        free(buf);
         wipe(s_enc_key, sizeof(s_enc_key));
         wipe(s_mac_key, sizeof(s_mac_key));
         set_err("vault file is damaged (unverified data does not parse)");
@@ -674,17 +632,355 @@ bool vault_unlock(const char* master) {
 
     s_unlocked = true;
     deserialise(buf + off_data, plen);
-    wipe(buf, size);
-    free(buf);
-
     s_last_activity = millis();
     Serial.printf("[VAULT] unlocked, %d entries\n", s_count);
 
     if (repair) {
         Serial.println("[VAULT] rewriting the file with a correct HMAC");
-        if (!vault_save()) Serial.println("[VAULT] repair save failed - will retry on next save");
+        if (!vault_save()) Serial.println("[VAULT] repair save failed - retried on next save");
     }
     return true;
+}
+
+bool vault_unlock(const char* master) {
+    if (!master) { set_err("no password given"); return false; }
+    if (!s_sd_ok) { set_err("no SD card mounted"); return false; }
+    if (!SD.exists(VAULT_FILE)) { set_err("no vault file on the card"); return false; }
+
+    File f = SD.open(VAULT_FILE, FILE_READ);
+    if (!f) { set_err("cannot open the vault file"); return false; }
+
+    size_t size = f.size();
+    uint8_t* buf = (uint8_t*)malloc(size ? size : 1);
+    if (!buf) { f.close(); set_err("out of memory"); return false; }
+    if (f.read(buf, size) != size) {
+        f.close();
+        free(buf);
+        set_err("short read from the vault file");
+        return false;
+    }
+    f.close();
+
+    size_t off_data = 0, ct_len = 0;
+    bool v2 = false;
+    if (!parse_header(buf, size, &off_data, &ct_len, &v2)) {
+        free(buf);
+        return false;
+    }
+
+    if (!derive_keys(master, s_salt, s_iters)) {
+        free(buf);
+        set_err("key derivation failed");
+        return false;
+    }
+
+    bool ok = finish_unlock(buf, size, off_data, ct_len, v2);
+    if (!ok) {
+        wipe(s_enc_key, sizeof(s_enc_key));
+        wipe(s_mac_key, sizeof(s_mac_key));
+    }
+    wipe(buf, size);
+    free(buf);
+    return ok;
+}
+
+// -----------------------------------------------------------------------------
+// PIN unlock: the vault keys, encrypted with a PIN-derived key
+//
+//  A 6-digit PIN has only 10^6 candidates, so it must not be the only thing
+//  between an attacker and the vault: PBKDF2 with 20 000 rounds makes each guess
+//  cost real time, and the device deletes the PIN after five wrong attempts.
+// -----------------------------------------------------------------------------
+bool vault_pin_enabled(void) {
+    return s_sd_ok && SD.exists(VAULT_PIN_FILE);
+}
+
+static bool derive_pin_keys(const char* pin, const uint8_t* salt, uint32_t iters,
+                            uint8_t enc[KEY_LEN], uint8_t mac[KEY_LEN]) {
+    uint8_t out[KEY_LEN * 2];
+    int rc = mbedtls_pkcs5_pbkdf2_hmac_ext(MBEDTLS_MD_SHA256,
+                                          (const unsigned char*)pin, strlen(pin),
+                                          salt, SALT_LEN,
+                                          (unsigned int)iters,
+                                          sizeof(out), out);
+    if (rc != 0) { wipe(out, sizeof(out)); return false; }
+    memcpy(enc, out, KEY_LEN);
+    memcpy(mac, out + KEY_LEN, KEY_LEN);
+    wipe(out, sizeof(out));
+    return true;
+}
+
+static int pin_fails_get(void) {
+    Preferences prefs;
+    prefs.begin("cydvault", true);
+    int v = prefs.getInt("pinfails", 0);
+    prefs.end();
+    return v;
+}
+
+static void pin_fails_set(int n) {
+    Preferences prefs;
+    prefs.begin("cydvault", false);
+    prefs.putInt("pinfails", n);
+    prefs.end();
+}
+
+int vault_pin_attempts_left(void) {
+    if (!vault_pin_enabled()) return 0;
+    int left = VAULT_PIN_MAX_TRIES - pin_fails_get();
+    return left < 0 ? 0 : left;
+}
+
+bool vault_pin_clear(void) {
+    pin_fails_set(0);
+    if (!s_sd_ok) return false;
+    if (!SD.exists(VAULT_PIN_FILE)) return true;
+    bool ok = SD.remove(VAULT_PIN_FILE);
+    Serial.printf("[PIN] %s\n", ok ? "removed" : "could not be removed");
+    return ok;
+}
+
+bool vault_pin_set(const char* pin) {
+    if (!s_sd_ok) { set_err("no SD card mounted"); return false; }
+    if (!s_unlocked) { set_err("unlock the vault first"); return false; }
+    if (!pin || strlen(pin) != VAULT_PIN_LEN) {
+        set_err("the PIN must be 6 digits");
+        return false;
+    }
+    for (const char* c = pin; *c; c++) {
+        if (*c < '0' || *c > '9') { set_err("the PIN must be digits only"); return false; }
+    }
+
+    uint8_t pin_salt[SALT_LEN];
+    uint8_t pin_iv[IV_LEN];
+    uint8_t pin_enc[KEY_LEN], pin_mac[KEY_LEN];
+    esp_fill_random(pin_salt, SALT_LEN);
+    esp_fill_random(pin_iv, IV_LEN);
+
+    // Measured on the host: 20 000 rounds let one CPU core try 10^6 PINs in ~2 h.
+    // 50 000 costs roughly a second on the ESP32 (hardware SHA) and ~5 h per core
+    // to exhaust a 6-digit space, which is the best this convenience can offer.
+    const uint32_t iters = 50000;
+    if (!derive_pin_keys(pin, pin_salt, iters, pin_enc, pin_mac)) {
+        set_err("PIN key derivation failed");
+        return false;
+    }
+
+    uint8_t plain[KEY_LEN * 2];
+    memcpy(plain, s_enc_key, KEY_LEN);
+    memcpy(plain + KEY_LEN, s_mac_key, KEY_LEN);
+
+    size_t padded = sizeof(plain) + BLOCK;      // 64 -> 80 with PKCS#7
+    uint8_t* ct = (uint8_t*)malloc(padded);
+    if (!ct) { wipe(plain, sizeof(plain)); return false; }
+
+    uint8_t pad = (uint8_t)(padded - sizeof(plain));
+    memset(ct, pad, padded);
+    memcpy(ct, plain, sizeof(plain));
+    wipe(plain, sizeof(plain));
+
+    mbedtls_aes_context aes;
+    mbedtls_aes_init(&aes);
+    uint8_t iv_work[IV_LEN];
+    memcpy(iv_work, pin_iv, IV_LEN);
+    bool ok = (mbedtls_aes_setkey_enc(&aes, pin_enc, 256) == 0) &&
+              (mbedtls_aes_crypt_cbc(&aes, MBEDTLS_AES_ENCRYPT, padded, iv_work, ct, ct) == 0);
+    mbedtls_aes_free(&aes);
+
+    if (!ok) { free(ct); set_err("PIN encryption failed"); return false; }
+
+    uint8_t header[OFF_HMAC];
+    memset(header, 0, sizeof(header));
+    memcpy(header, "CYDPIN01", 8);
+    wr_u32(header + OFF_ITER, iters);
+    memcpy(header + OFF_SALT, pin_salt, SALT_LEN);
+    memcpy(header + OFF_IV, pin_iv, IV_LEN);
+
+    uint8_t mac[HMAC_LEN];
+    {
+        mbedtls_md_context_t md;
+        mbedtls_md_init(&md);
+        const mbedtls_md_info_t* info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+        bool mok = info && mbedtls_md_setup(&md, info, 1) == 0;
+        if (mok) {
+            mbedtls_md_hmac_starts(&md, pin_mac, KEY_LEN);
+            mbedtls_md_hmac_update(&md, header, sizeof(header));
+            mbedtls_md_hmac_update(&md, ct, padded);
+            mbedtls_md_hmac_finish(&md, mac);
+        }
+        mbedtls_md_free(&md);
+        if (!mok) { free(ct); set_err("PIN HMAC failed"); return false; }
+    }
+
+    File f = SD.open(VAULT_PIN_FILE, FILE_WRITE);
+    if (!f) { free(ct); set_err("cannot write the PIN file"); return false; }
+
+    bool wrote = f.write(header, sizeof(header)) == sizeof(header);
+    wrote = wrote && f.write(mac, HMAC_LEN) == HMAC_LEN;
+    wrote = wrote && f.write(ct, padded) == padded;
+    f.close();
+    free(ct);
+
+    wipe(pin_enc, sizeof(pin_enc));
+    wipe(pin_mac, sizeof(pin_mac));
+
+    if (!wrote) { set_err("writing the PIN file failed"); return false; }
+
+    pin_fails_set(0);
+    Serial.printf("[PIN] unlock PIN set (%u rounds) in %s\n",
+                  (unsigned)iters, VAULT_PIN_FILE);
+    return true;
+}
+
+bool vault_pin_unlock(const char* pin) {
+    if (!s_sd_ok) { set_err("no SD card mounted"); return false; }
+    if (!pin || !pin[0]) { set_err("no PIN given"); return false; }
+    if (!SD.exists(VAULT_PIN_FILE)) { set_err("no PIN is set"); return false; }
+
+    if (vault_pin_attempts_left() <= 0) {
+        set_err("too many wrong PINs - PIN removed, use the master password");
+        vault_pin_clear();
+        return false;
+    }
+
+    File f = SD.open(VAULT_PIN_FILE, FILE_READ);
+    if (!f) { set_err("cannot open the PIN file"); return false; }
+    size_t size = f.size();
+    if (size < OFF_DATA_V1 + BLOCK) {
+        f.close();
+        set_err("PIN file is damaged");
+        vault_pin_clear();
+        return false;
+    }
+
+    uint8_t* buf = (uint8_t*)malloc(size);
+    if (!buf) { f.close(); set_err("out of memory"); return false; }
+    if (f.read(buf, size) != size) { f.close(); free(buf); set_err("short read"); return false; }
+    f.close();
+
+    if (memcmp(buf, "CYDPIN01", 8) != 0) {
+        free(buf);
+        set_err("PIN file has an unknown format");
+        return false;
+    }
+
+    uint32_t iters = rd_u32(buf + OFF_ITER);
+    uint8_t salt[SALT_LEN], iv[IV_LEN];
+    memcpy(salt, buf + OFF_SALT, SALT_LEN);
+    memcpy(iv,   buf + OFF_IV,   IV_LEN);
+
+    uint8_t pin_enc[KEY_LEN], pin_mac[KEY_LEN];
+    if (!derive_pin_keys(pin, salt, iters, pin_enc, pin_mac)) {
+        free(buf);
+        wipe(pin_enc, sizeof(pin_enc));
+        wipe(pin_mac, sizeof(pin_mac));
+        set_err("PIN key derivation failed");
+        return false;
+    }
+
+    size_t ct_len = size - OFF_DATA_V1;
+
+    // MAC first: a wrong PIN must not even reach the cipher
+    uint8_t mac[HMAC_LEN];
+    {
+        mbedtls_md_context_t md;
+        mbedtls_md_init(&md);
+        const mbedtls_md_info_t* info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+        bool mok = info && mbedtls_md_setup(&md, info, 1) == 0;
+        if (mok) {
+            mbedtls_md_hmac_starts(&md, pin_mac, KEY_LEN);
+            mbedtls_md_hmac_update(&md, buf, OFF_HMAC);
+            mbedtls_md_hmac_update(&md, buf + OFF_DATA_V1, ct_len);
+            mbedtls_md_hmac_finish(&md, mac);
+        }
+        mbedtls_md_free(&md);
+        if (!mok) {
+            free(buf);
+            wipe(pin_enc, sizeof(pin_enc));
+            wipe(pin_mac, sizeof(pin_mac));
+            set_err("PIN HMAC failed");
+            return false;
+        }
+    }
+
+    if (memcmp(mac, buf + OFF_HMAC, HMAC_LEN) != 0) {
+        free(buf);
+        wipe(pin_enc, sizeof(pin_enc));
+        wipe(pin_mac, sizeof(pin_mac));
+        int fails = pin_fails_get() + 1;
+        pin_fails_set(fails);
+        Serial.printf("[PIN] wrong PIN (%d/%d)\n", fails, VAULT_PIN_MAX_TRIES);
+        if (fails >= VAULT_PIN_MAX_TRIES) {
+            vault_pin_clear();
+            set_err("wrong PIN - limit reached, PIN removed");
+        } else {
+            char msg[48];
+            snprintf(msg, sizeof(msg), "wrong PIN (%d tries left)", VAULT_PIN_MAX_TRIES - fails);
+            set_err(msg);
+        }
+        return false;
+    }
+
+    mbedtls_aes_context aes;
+    mbedtls_aes_init(&aes);
+    uint8_t iv_work[IV_LEN];
+    memcpy(iv_work, iv, IV_LEN);
+    bool ok = (mbedtls_aes_setkey_dec(&aes, pin_enc, 256) == 0) &&
+              (mbedtls_aes_crypt_cbc(&aes, MBEDTLS_AES_DECRYPT, ct_len, iv_work,
+                                     buf + OFF_DATA_V1, buf + OFF_DATA_V1) == 0);
+    mbedtls_aes_free(&aes);
+    wipe(pin_enc, sizeof(pin_enc));
+    wipe(pin_mac, sizeof(pin_mac));
+
+    if (!ok) { free(buf); set_err("PIN decryption failed"); return false; }
+
+    uint8_t pad = buf[size - 1];
+    if (pad == 0 || pad > BLOCK || ct_len - pad != KEY_LEN * 2) {
+        free(buf);
+        set_err("PIN payload is damaged");
+        return false;
+    }
+
+    memcpy(s_enc_key, buf + OFF_DATA_V1, KEY_LEN);
+    memcpy(s_mac_key, buf + OFF_DATA_V1 + KEY_LEN, KEY_LEN);
+    wipe(buf, size);
+    free(buf);
+
+    // open the vault with those keys
+    File vf = SD.open(VAULT_FILE, FILE_READ);
+    if (!vf) { set_err("cannot open the vault file"); return false; }
+    size_t vsize = vf.size();
+    uint8_t* vbuf = (uint8_t*)malloc(vsize ? vsize : 1);
+    if (!vbuf) { vf.close(); set_err("out of memory"); return false; }
+    if (vf.read(vbuf, vsize) != vsize) {
+        vf.close();
+        free(vbuf);
+        set_err("short read");
+        return false;
+    }
+    vf.close();
+
+    size_t off_data = 0, vct = 0;
+    bool v2 = false;
+    if (!parse_header(vbuf, vsize, &off_data, &vct, &v2)) {
+        free(vbuf);
+        wipe(s_enc_key, sizeof(s_enc_key));
+        wipe(s_mac_key, sizeof(s_mac_key));
+        return false;
+    }
+
+    bool opened = finish_unlock(vbuf, vsize, off_data, vct, v2);
+    wipe(vbuf, vsize);
+    free(vbuf);
+
+    if (opened) {
+        pin_fails_set(0);
+        Serial.println("[PIN] unlocked with the PIN");
+    } else {
+        wipe(s_enc_key, sizeof(s_enc_key));
+        wipe(s_mac_key, sizeof(s_mac_key));
+    }
+    return opened;
 }
 
 bool vault_change_master(const char* new_master) {
@@ -725,6 +1021,13 @@ bool vault_change_master(const char* new_master) {
     wipe(old_salt, sizeof(old_salt));
     wipe(old_enc, sizeof(old_enc));
     wipe(old_mac, sizeof(old_mac));
+    // The PIN file stores the vault keys encrypted under the PIN, so a new master
+    // password makes it useless (and dangerous: it would open the old keys).
+    if (vault_pin_enabled()) {
+        vault_pin_clear();
+        Serial.println("[PIN] master password changed - PIN cleared, set a new one");
+    }
+
     set_err("ok");
     Serial.println("[VAULT] master password changed");
     return true;

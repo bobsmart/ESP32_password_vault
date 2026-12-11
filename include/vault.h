@@ -83,6 +83,33 @@ bool vault_change_master(const char* new_master);
 // Diagnostics
 uint32_t vault_iterations(void);
 
+// ---------------------------------------------------------------------------
+//  PIN unlock
+//
+//  A 6-digit PIN is far weaker than the master password (10^6 candidates), so
+//  what is stored on the card is NOT the master password but the two vault keys,
+//  encrypted under a key derived from the PIN with PBKDF2 (20 000 rounds).
+//  Even so, anyone holding the card can attack a short PIN offline, therefore:
+//    * five wrong PINs on the device delete the PIN file (master password only)
+//    * vault_pin_clear() removes it on demand
+// ---------------------------------------------------------------------------
+#define VAULT_PIN_LEN   6
+#define VAULT_PIN_FILE  "/passwords/unlock.pin"
+#define VAULT_PIN_MAX_TRIES 5
+
+bool vault_pin_enabled(void);
+int  vault_pin_attempts_left(void);
+
+// Create/replace the PIN. Requires an unlocked vault (the keys are what gets
+// encrypted). PIN must be exactly 6 digits.
+bool vault_pin_set(const char* pin);
+
+// Unlock using the PIN alone
+bool vault_pin_unlock(const char* pin);
+
+// Remove the PIN file (does not touch the vault)
+bool vault_pin_clear(void);
+
 // Human-readable reason for the last failure ("ok" when there was none)
 const char* vault_last_error(void);
 

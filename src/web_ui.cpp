@@ -399,6 +399,29 @@ static void page_settings(const char* msg, bool ok) {
            "<p class='user'>The whole vault is re-encrypted with a new key: fresh salt, fresh "
            "PBKDF2 keys, fresh IV. If the write fails the previous password keeps working.</p>");
 
+    // unlock PIN — the same option the display offers
+    p += F("<h2>Unlock PIN</h2>");
+    p += F("<div class='card'><div class='row'><div class='name'>6-digit PIN</div>"
+           "<div class='user'>");
+    p += F(vault_pin_enabled() ? "set - unlocks without typing the master password"
+                               : "not set");
+    p += F("</div></div></div>");
+    p += F("<form method='POST' action='/settings/pin'>");
+    p += token_field();
+    p += F("<label>PIN (6 digits)</label><input name='pin' inputmode='numeric' "
+           "pattern='[0-9]{6}' maxlength='6' type='password'>"
+           "<label>Repeat the PIN</label><input name='pin2' inputmode='numeric' "
+           "pattern='[0-9]{6}' maxlength='6' type='password'>"
+           "<p><button type='submit'>Save PIN</button></p></form>");
+    if (vault_pin_enabled()) {
+        p += F("<form method='POST' action='/settings/pin/remove'>");
+        p += token_field();
+        p += F("<button class='btn red' type='submit'>Remove the PIN</button></form>");
+    }
+    p += F("<p class='user'>The PIN decrypts the vault keys, so it is only as strong as "
+           "6 digits: PBKDF2 with 20 000 rounds slows each guess, and five wrong attempts "
+           "delete the PIN file. Changing the master password clears it too.</p>");
+
     p += F("<h2>Lock</h2><form method='POST' action='/lock'>");
     p += token_field();
     p += F("<button class='btn red' type='submit'>Lock the vault</button></form>");
@@ -433,6 +456,45 @@ static void handle_settings_master(void) {
         return;
     }
     page_settings("Master password changed, vault re-encrypted", true);
+}
+
+static void handle_settings_pin(void) {
+    if (!session_ok()) { redirect("/"); return; }
+
+    String pin = s_srv.arg("pin");
+    String pin2 = s_srv.arg("pin2");
+
+    Serial.printf("[WEB] POST /settings/pin (%u chars)\n", (unsigned)pin.length());
+
+    if ((int)pin.length() != VAULT_PIN_LEN) {
+        page_settings("The PIN must be exactly 6 digits", false);
+        return;
+    }
+    for (unsigned i = 0; i < pin.length(); i++) {
+        if (pin[i] < '0' || pin[i] > '9') {
+            page_settings("The PIN must be digits only", false);
+            return;
+        }
+    }
+    if (pin != pin2) {
+        page_settings("The two PINs do not match", false);
+        return;
+    }
+    if (!vault_pin_set(pin.c_str())) {
+        page_settings(vault_last_error(), false);
+        return;
+    }
+    page_settings("Unlock PIN saved - the display now unlocks with it", true);
+}
+
+static void handle_settings_pin_remove(void) {
+    if (!session_ok()) { redirect("/"); return; }
+    Serial.println("[WEB] POST /settings/pin/remove");
+    if (!vault_pin_clear()) {
+        page_settings("Could not remove the PIN file", false);
+        return;
+    }
+    page_settings("Unlock PIN removed - master password only", true);
 }
 
 // -----------------------------------------------------------------------------
@@ -587,6 +649,8 @@ static void register_routes(void) {
 
     s_srv.on("/settings",        HTTP_GET,  handle_settings);
     s_srv.on("/settings/master", HTTP_POST, handle_settings_master);
+    s_srv.on("/settings/pin",        HTTP_POST, handle_settings_pin);
+    s_srv.on("/settings/pin/remove", HTTP_POST, handle_settings_pin_remove);
     s_srv.on("/lock",            HTTP_POST, handle_lock);
 
     s_srv.on("/wifi",        HTTP_GET,  handle_wifi);

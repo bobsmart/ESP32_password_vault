@@ -76,6 +76,7 @@ static lv_obj_t* s_scr_detail   = nullptr;
 static lv_obj_t* s_scr_add      = nullptr;
 static lv_obj_t* s_scr_wifi     = nullptr;
 static lv_obj_t* s_scr_vsettings = nullptr;   // vault settings (change master, lock)
+static lv_obj_t* s_scr_pinset    = nullptr;   // set/remove the 6-digit unlock PIN
 static lv_obj_t* s_scr_master   = nullptr;    // change master password
 
 static lv_obj_t* s_lbl_status   = nullptr;   // one-line status at the bottom of the status screen
@@ -89,6 +90,14 @@ static lv_obj_t* s_lbl_unlock_title   = nullptr;
 static lv_obj_t* s_lbl_unlock_passcap = nullptr;
 static lv_obj_t* s_lbl_unlock_confcap = nullptr;
 static lv_obj_t* s_lbl_unlock_btn     = nullptr;
+static lv_obj_t* s_btn_unlock_mode    = nullptr;  // "Use master password" / "Use PIN"
+static lv_obj_t* s_lbl_unlock_mode    = nullptr;
+static lv_obj_t* s_lbl_pin_row        = nullptr;  // vault settings: PIN state
+static lv_obj_t* s_btn_pin_remove     = nullptr;
+static lv_obj_t* s_ta_pin1            = nullptr;
+static lv_obj_t* s_ta_pin2            = nullptr;
+static lv_obj_t* s_lbl_pin_msg        = nullptr;
+static bool      s_unlock_pin_mode    = false;    // is the unlock field asking for a PIN?
 static lv_obj_t* s_kb_unlock          = nullptr;
 
 // WiFi setup screen
@@ -253,8 +262,8 @@ static lv_obj_t* mk_row(lv_obj_t* parent, int y, const char* caption, uint32_t c
 }
 
 static void show_screen(lv_obj_t* target) {
-    lv_obj_t* all[8] = { s_scr_status, s_scr_unlock, s_scr_list, s_scr_detail, s_scr_add,
-                         s_scr_wifi, s_scr_vsettings, s_scr_master };
+    lv_obj_t* all[9] = { s_scr_status, s_scr_unlock, s_scr_list, s_scr_detail, s_scr_add,
+                         s_scr_wifi, s_scr_vsettings, s_scr_master, s_scr_pinset };
     for (int i = 0; i < 8; i++) {
         if (!all[i]) continue;
         if (all[i] == target) lv_obj_clear_flag(all[i], LV_OBJ_FLAG_HIDDEN);
@@ -376,6 +385,61 @@ static void refresh_list(void);
 // The unlock screen is reconfigured in place instead of being deleted and rebuilt:
 // tearing down a full screen (with its keyboard) on every tap left the prompt hidden
 // behind the old objects. "Create" and "Unlock" differ only by one field and labels.
+// Pin mode reuses the single password field: digits only, 6 characters, numeric
+// keypad. Nothing else about the screen changes, so the in-place reconfiguration
+// below stays valid.
+static void apply_unlock_mode(void) {
+    bool pin_ok = vault_exists() && vault_pin_enabled();
+    if (!pin_ok) s_unlock_pin_mode = false;
+
+    if (s_ta_master) {
+        lv_textarea_set_text(s_ta_master, "");
+        if (s_unlock_pin_mode) {
+            lv_textarea_set_accepted_chars(s_ta_master, "0123456789");
+            lv_textarea_set_max_length(s_ta_master, VAULT_PIN_LEN);
+            lv_textarea_set_placeholder_text(s_ta_master, "6-digit PIN");
+        } else {
+            lv_textarea_set_accepted_chars(s_ta_master, NULL);
+            lv_textarea_set_max_length(s_ta_master, 64);
+            lv_textarea_set_placeholder_text(s_ta_master, "master password");
+        }
+    }
+    if (s_kb_unlock) {
+        lv_keyboard_set_mode(s_kb_unlock,
+                             s_unlock_pin_mode ? LV_KEYBOARD_MODE_NUMBER
+                                               : LV_KEYBOARD_MODE_TEXT_LOWER);
+    }
+    if (s_lbl_unlock_passcap) {
+        lv_label_set_text(s_lbl_unlock_passcap,
+                          s_unlock_pin_mode ? "enter the 6-digit PIN" : "master password");
+    }
+    if (s_lbl_unlock_btn) {
+        lv_label_set_text(s_lbl_unlock_btn,
+                          (!vault_exists() ? LV_SYMBOL_OK " Create"
+                                           : (s_unlock_pin_mode ? LV_SYMBOL_OK " Unlock"
+                                                                : LV_SYMBOL_OK " Unlock")));
+    }
+    if (s_btn_unlock_mode) {
+        if (pin_ok) {
+            lv_obj_clear_flag(s_btn_unlock_mode, LV_OBJ_FLAG_HIDDEN);
+            if (s_lbl_unlock_mode) {
+                lv_label_set_text(s_lbl_unlock_mode,
+                                  s_unlock_pin_mode ? "Use master password" : "Use 6-digit PIN");
+            }
+        } else {
+            lv_obj_add_flag(s_btn_unlock_mode, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+    Serial.printf("[UI] unlock mode: %s\n", s_unlock_pin_mode ? "PIN" : "password");
+}
+
+static void unlock_mode_cb(lv_event_t* e) {
+    (void)e;
+    s_last_touch = millis();
+    s_unlock_pin_mode = !s_unlock_pin_mode;
+    apply_unlock_mode();
+}
+
 static void refresh_unlock_screen(void) {
     bool creating = !vault_exists();
 
@@ -413,6 +477,10 @@ static void refresh_unlock_screen(void) {
         lv_obj_set_size(s_kb_unlock, SCR_W, creating ? 104 : 124);
         lv_obj_align(s_kb_unlock, LV_ALIGN_BOTTOM_MID, 0, 0);
     }
+
+    // a stored PIN is the default way in; the toggle switches to the password
+    s_unlock_pin_mode = (!creating && vault_pin_enabled());
+    apply_unlock_mode();
 
     if (s_ta_master)  lv_textarea_set_text(s_ta_master, "");
     if (s_ta_confirm) lv_textarea_set_text(s_ta_confirm, "");
@@ -470,6 +538,37 @@ static void primary_cb(lv_event_t* e) {
         if (s_lbl_status) {
             lv_label_set_text_fmt(s_lbl_status, "vault unavailable: %s", vault_last_error());
         }
+        return;
+    }
+
+    // PIN mode: the same field carries six digits
+    if (s_unlock_pin_mode && vault_exists() && vault_pin_enabled()) {
+        const char* pin = s_ta_master ? lv_textarea_get_text(s_ta_master) : "";
+        if ((int)strlen(pin) != VAULT_PIN_LEN) {
+            if (s_lbl_status) {
+                lv_label_set_text_fmt(s_lbl_status, "the PIN is %d digits", VAULT_PIN_LEN);
+            }
+            return;
+        }
+        if (s_lbl_status) lv_label_set_text(s_lbl_status, "checking PIN...");
+        lv_refr_now(NULL);          // the KDF blocks this task for about a second
+
+        if (!vault_pin_unlock(pin)) {
+            if (s_lbl_status) {
+                lv_label_set_text_fmt(s_lbl_status, "PIN rejected: %s", vault_last_error());
+            }
+            if (s_ta_master) lv_textarea_set_text(s_ta_master, "");
+            if (vault_pin_attempts_left() == 0) {   // file removed: fall back to the password
+                s_unlock_pin_mode = false;
+                apply_unlock_mode();
+            }
+            return;
+        }
+        if (s_lbl_status) lv_label_set_text(s_lbl_status, "unlocked with the PIN");
+        lv_textarea_set_text(s_ta_master, "");
+        s_last_touch = millis();
+        refresh_list();
+        show_screen(s_scr_list);
         return;
     }
 
@@ -772,6 +871,15 @@ static void build_unlock(void) {
     lv_textarea_set_max_length(s_ta_confirm, 64);
     lv_textarea_set_placeholder_text(s_ta_confirm, "repeat the password");
 
+    // shown only when a PIN exists and the vault is not being created
+    s_btn_unlock_mode = mk_button(s_scr_unlock, "", 8, TOP_H + 60, SCR_W - 16, 24,
+                                  unlock_mode_cb, 0x8888AA);
+    s_lbl_unlock_mode = lv_label_create(s_btn_unlock_mode);
+    lv_label_set_text(s_lbl_unlock_mode, "Use 6-digit PIN");
+    lv_obj_set_style_text_font(s_lbl_unlock_mode, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_set_style_text_color(s_lbl_unlock_mode, lv_color_hex(0x88CCFF), LV_PART_MAIN);
+    lv_obj_center(s_lbl_unlock_mode);
+
     s_kb_unlock = lv_keyboard_create(s_scr_unlock);
     lv_obj_set_size(s_kb_unlock, SCR_W, 124);
     lv_obj_align(s_kb_unlock, LV_ALIGN_BOTTOM_MID, 0, 0);
@@ -999,13 +1107,150 @@ static void vsettings_back_cb(lv_event_t* e) {
     show_screen(s_scr_list);
 }
 
+// -----------------------------------------------------------------------------
+// PIN setup (vault settings -> Unlock PIN)
+//
+// The PIN is a convenience for the panel: it decrypts the vault keys, so it must
+// live behind a slow KDF and is wiped after five wrong tries.
+// -----------------------------------------------------------------------------
+static void pin_msg(const char* msg) {
+    if (s_lbl_pin_msg) lv_label_set_text(s_lbl_pin_msg, msg);
+}
+
+static void refresh_pin_setup(void) {
+    if (!s_scr_pinset) return;
+
+    bool on = vault_pin_enabled();
+    pin_msg(on ? "Unlock PIN - change it" : "Unlock PIN");
+
+    if (s_btn_pin_remove) {
+        if (on) lv_obj_clear_flag(s_btn_pin_remove, LV_OBJ_FLAG_HIDDEN);
+        else    lv_obj_add_flag(s_btn_pin_remove, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (s_ta_pin1) lv_textarea_set_text(s_ta_pin1, "");
+    if (s_ta_pin2) lv_textarea_set_text(s_ta_pin2, "");
+}
+
+static void pin_setup_back_cb(lv_event_t* e) {
+    (void)e;
+    s_last_touch = millis();
+    if (s_lbl_pin_row) {
+        lv_label_set_text(s_lbl_pin_row, vault_pin_enabled() ? "6-digit PIN" : "not set");
+    }
+    show_screen(s_scr_vsettings);
+}
+
+static void pin_save_cb(lv_event_t* e) {
+    (void)e;
+    s_last_touch = millis();
+
+    const char* p1 = s_ta_pin1 ? lv_textarea_get_text(s_ta_pin1) : "";
+    const char* p2 = s_ta_pin2 ? lv_textarea_get_text(s_ta_pin2) : "";
+
+    if ((int)strlen(p1) != VAULT_PIN_LEN) {
+        pin_msg("the PIN must be 6 digits");
+        return;
+    }
+    if (strcmp(p1, p2) != 0) {
+        pin_msg("the two PINs do not match");
+        return;
+    }
+    if (!vault_pin_set(p1)) {
+        pin_msg(vault_last_error());
+        return;
+    }
+
+    lv_textarea_set_text(s_ta_pin1, "");
+    lv_textarea_set_text(s_ta_pin2, "");
+    if (s_lbl_pin_row) lv_label_set_text(s_lbl_pin_row, "6-digit PIN");
+    pin_msg("PIN saved - unlock with it from now on");
+    Serial.println("[PIN] unlock PIN stored");
+}
+
+static void pin_remove_cb(lv_event_t* e) {
+    (void)e;
+    s_last_touch = millis();
+    vault_pin_clear();
+    if (s_lbl_pin_row) lv_label_set_text(s_lbl_pin_row, "not set");
+    refresh_pin_setup();
+    pin_msg("PIN removed - master password only");
+}
+
+static void build_pin_setup(void) {
+    s_scr_pinset = mk_screen();
+    lv_obj_t* bar = mk_topbar(s_scr_pinset, "Unlock PIN", pin_setup_back_cb);
+    s_lbl_pin_msg = lv_obj_get_child(bar, 0);
+
+    lv_obj_t* c1 = lv_label_create(s_scr_pinset);
+    lv_label_set_text(c1, "6-digit PIN");
+    lv_obj_set_style_text_color(c1, lv_color_hex(0x8888AA), LV_PART_MAIN);
+    lv_obj_set_style_text_font(c1, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_align(c1, LV_ALIGN_TOP_LEFT, 10, TOP_H + 2);
+
+    s_ta_pin1 = lv_textarea_create(s_scr_pinset);
+    lv_obj_set_size(s_ta_pin1, SCR_W - 20, 30);
+    lv_obj_align(s_ta_pin1, LV_ALIGN_TOP_MID, 0, TOP_H + 16);
+    lv_textarea_set_one_line(s_ta_pin1, true);
+    lv_textarea_set_password_mode(s_ta_pin1, true);
+    lv_textarea_set_accepted_chars(s_ta_pin1, "0123456789");
+    lv_textarea_set_max_length(s_ta_pin1, VAULT_PIN_LEN);
+    lv_textarea_set_placeholder_text(s_ta_pin1, "PIN");
+
+    lv_obj_t* c2 = lv_label_create(s_scr_pinset);
+    lv_label_set_text(c2, "repeat it");
+    lv_obj_set_style_text_color(c2, lv_color_hex(0x8888AA), LV_PART_MAIN);
+    lv_obj_set_style_text_font(c2, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_align(c2, LV_ALIGN_TOP_LEFT, 10, TOP_H + 50);
+
+    s_ta_pin2 = lv_textarea_create(s_scr_pinset);
+    lv_obj_set_size(s_ta_pin2, SCR_W - 20, 30);
+    lv_obj_align(s_ta_pin2, LV_ALIGN_TOP_MID, 0, TOP_H + 64);
+    lv_textarea_set_one_line(s_ta_pin2, true);
+    lv_textarea_set_password_mode(s_ta_pin2, true);
+    lv_textarea_set_accepted_chars(s_ta_pin2, "0123456789");
+    lv_textarea_set_max_length(s_ta_pin2, VAULT_PIN_LEN);
+    lv_textarea_set_placeholder_text(s_ta_pin2, "repeat the PIN");
+
+    s_btn_pin_remove = mk_button(s_scr_pinset, LV_SYMBOL_TRASH " Remove", SCR_W - 128,
+                                 TOP_H + 96, 118, 24, pin_remove_cb, 0xFF6666);
+
+    lv_obj_t* save = mk_button(s_scr_pinset, LV_SYMBOL_SAVE " Save PIN", 10,
+                               TOP_H + 96, 150, 24, pin_save_cb, 0x00E5FF);
+
+    lv_obj_t* kb = lv_keyboard_create(s_scr_pinset);
+    lv_obj_set_size(kb, SCR_W, 92);
+    lv_obj_align(kb, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_keyboard_set_mode(kb, LV_KEYBOARD_MODE_NUMBER);
+    lv_keyboard_set_textarea(kb, s_ta_pin1);
+
+    lv_obj_add_event_cb(s_ta_pin1, [](lv_event_t* e) {
+        lv_obj_t* kb2 = (lv_obj_t*)lv_event_get_user_data(e);
+        lv_keyboard_set_textarea(kb2, s_ta_pin1);
+    }, LV_EVENT_CLICKED, kb);
+    lv_obj_add_event_cb(s_ta_pin2, [](lv_event_t* e) {
+        lv_obj_t* kb2 = (lv_obj_t*)lv_event_get_user_data(e);
+        lv_keyboard_set_textarea(kb2, s_ta_pin2);
+    }, LV_EVENT_CLICKED, kb);
+
+    (void)save;
+    refresh_pin_setup();
+}
+
+static void open_pin_setup_cb(lv_event_t* e) {
+    (void)e;
+    s_last_touch = millis();
+    refresh_pin_setup();
+    show_screen(s_scr_pinset);
+}
+
 static void build_vsettings(void) {
     s_scr_vsettings = mk_screen();
     mk_topbar(s_scr_vsettings, "Vault settings", vsettings_back_cb);
 
-    mk_row(s_scr_vsettings, TOP_H + 6, "Entries", 0xE8E8F0, &s_lbl_vset, NULL);
+    mk_row(s_scr_vsettings, TOP_H + 4, "Entries", 0xE8E8F0, &s_lbl_vset, NULL);
 
-    lv_obj_t* b1 = mk_button(s_scr_vsettings, "", 8, TOP_H + 46, SCR_W - 16, 32,
+    // change master password
+    lv_obj_t* b1 = mk_button(s_scr_vsettings, "", 8, TOP_H + 40, SCR_W - 16, 30,
                              open_master_change_cb, 0x00E5FF);
     lv_obj_t* t1 = lv_label_create(b1);
     lv_label_set_text(t1, LV_SYMBOL_KEYBOARD "  Change master password");
@@ -1013,18 +1258,33 @@ static void build_vsettings(void) {
     lv_obj_set_style_text_color(t1, lv_color_hex(0x00E5FF), LV_PART_MAIN);
     lv_obj_center(t1);
 
-    mk_button(s_scr_vsettings, LV_SYMBOL_CLOSE "  Lock vault", 8, TOP_H + 86, 150, 32,
+    // unlock PIN: the row label shows the current state
+    lv_obj_t* b2 = mk_button(s_scr_vsettings, "", 8, TOP_H + 74, SCR_W - 16, 30,
+                             open_pin_setup_cb, 0x66DD88);
+    lv_obj_t* t2 = lv_label_create(b2);
+    lv_obj_align(t2, LV_ALIGN_LEFT_MID, 8, 0);
+    lv_label_set_text(t2, LV_SYMBOL_EDIT "  Unlock PIN");
+    lv_obj_set_style_text_font(t2, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_set_style_text_color(t2, lv_color_hex(0x66DD88), LV_PART_MAIN);
+
+    s_lbl_pin_row = lv_label_create(b2);
+    lv_label_set_text(s_lbl_pin_row, vault_pin_enabled() ? "6-digit PIN" : "not set");
+    lv_obj_set_style_text_font(s_lbl_pin_row, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_set_style_text_color(s_lbl_pin_row, lv_color_hex(0xAAAAAA), LV_PART_MAIN);
+    lv_obj_align(s_lbl_pin_row, LV_ALIGN_RIGHT_MID, -8, 0);
+
+    mk_button(s_scr_vsettings, LV_SYMBOL_CLOSE "  Lock vault", 8, TOP_H + 108, 150, 30,
               vsettings_lock_cb, 0xFF6666);
 
     lv_obj_t* hint = lv_label_create(s_scr_vsettings);
     lv_obj_set_width(hint, SCR_W - 16);
     lv_label_set_long_mode(hint, LV_LABEL_LONG_WRAP);
     lv_label_set_text(hint,
-        "Changing the master password re-encrypts the whole vault with a new key "
-        "(fresh salt and IV). There is no recovery if it is forgotten.");
+        "A new master password re-encrypts the vault and clears the PIN. "
+        "The PIN unlocks with 6 digits, so five wrong tries delete it.");
     lv_obj_set_style_text_color(hint, lv_color_hex(0x666677), LV_PART_MAIN);
     lv_obj_set_style_text_font(hint, &lv_font_montserrat_12, LV_PART_MAIN);
-    lv_obj_align(hint, LV_ALIGN_BOTTOM_LEFT, 8, -6);
+    lv_obj_align(hint, LV_ALIGN_BOTTOM_LEFT, 8, -4);
 }
 
 // -----------------------------------------------------------------------------
@@ -1301,6 +1561,7 @@ void setup(void) {
     build_add();
     build_wifi();
     build_vsettings();
+    build_pin_setup();
     build_master();
 
     web_ui_begin();          // management UI on port 80, both AP and station mode
