@@ -39,7 +39,9 @@ extern "C" {
 #define VAULT_NAME_LEN     40
 #define VAULT_USER_LEN     64
 #define VAULT_PASS_LEN     96
-#define VAULT_NOTE_LEN     48
+// Big enough to carry the note plus the last two rotated passwords
+// ("prev: <password> | prev: <password>"), which is what the web UI appends.
+#define VAULT_NOTE_LEN     96
 #define VAULT_MASTER_MIN   6      // minimum master password length
 
 typedef struct {
