@@ -30,6 +30,9 @@ bool ble_kbd_is_connected(void);
 // queue is busy; copying happens here, so the caller's buffers can go away.
 bool ble_kbd_type_credentials(const char* user, const char* pass);
 
+// Queue one field on its own (no TAB between): used by the per-field arrows
+bool ble_kbd_type_text(const char* text);
+
 // Queue a single key tap (see hid_map.h for codes)
 bool ble_kbd_tap(uint8_t keycode, uint8_t modifier);
 

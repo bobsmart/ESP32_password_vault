@@ -60,8 +60,10 @@ The CYD also advertises itself as a **BLE HID keyboard** named after its access 
 (`CYD-Vault-F0A4`), so a stored credential can be typed into a phone, tablet, TV or laptop
 login box without retyping it.
 
-- every row in the entry list carries a green **➤** arrow, and the detail screen has one next to
-  the password: both send **username → TAB → password** as keystrokes
+- every row in the entry list carries a green **➤** arrow that sends **username → TAB → password**
+- the detail screen has a green **➤** beside *each* field (username, password) to type that one
+  value on its own, plus a blue **➤ user + TAB + pass** button for the whole credential — useful when
+  a site asks for the fields on separate pages or the TAB lands in the wrong box
 - the status screen shows `Bluetooth: advertising` / `host connected`
 - pair from the host once; bonding + LE Secure Connections are used, so it reconnects by itself
 - typing runs on its own task (`btkbd`), so the radio never stalls the touch UI

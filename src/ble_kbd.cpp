@@ -135,7 +135,7 @@ static void type_string(const char* s) {
 // worker: everything radio-bound happens here, never in the LVGL task
 // -----------------------------------------------------------------------------
 typedef struct {
-    uint8_t op;                       // 0 = credentials, 1 = single tap
+    uint8_t op;                       // 0 = credentials, 1 = single tap, 2 = one field
     uint8_t key;
     uint8_t mod;
     char user[VAULT_USER_LEN];
@@ -158,6 +158,10 @@ static void kb_task(void* arg) {
         } else if (job.op == 1) {
             Serial.printf("[BT] tapping key 0x%02X\n", job.key);
             send_report(job.mod, job.key);
+        } else if (job.op == 2) {
+            Serial.printf("[BT] typing one field, %u characters\n", (unsigned)strlen(job.user));
+            type_string(job.user);
+            Serial.println("[BT] done");
         } else if (!job.pass[0] && !job.user[0]) {
             Serial.println("[BT] empty request, nothing typed");
         } else {
@@ -317,6 +321,37 @@ bool ble_kbd_type_credentials(const char* user, const char* pass) {
     job.op = 0;
     strlcpy(job.user, user ? user : "", sizeof(job.user));
     strlcpy(job.pass, pass ? pass : "", sizeof(job.pass));
+
+    if (xQueueSend(s_queue, &job, 0) != pdTRUE) {
+        memset(&job, 0, sizeof(job));
+        Serial.println("[BT] queue full");
+        return false;
+    }
+    return true;
+}
+
+bool ble_kbd_type_text(const char* text) {
+    if (!s_queue) {
+        Serial.println("[BT] keyboard not started");
+        return false;
+    }
+    if (!s_connected) {
+        Serial.println("[BT] no host connected - pair the CYD first");
+        return false;
+    }
+    if (s_typing) {
+        Serial.println("[BT] already typing");
+        return false;
+    }
+    if (!text || !text[0]) {
+        Serial.println("[BT] that field is empty");
+        return false;
+    }
+
+    kb_job_t job;
+    memset(&job, 0, sizeof(job));
+    job.op = 2;
+    strlcpy(job.user, text, sizeof(job.user));
 
     if (xQueueSend(s_queue, &job, 0) != pdTRUE) {
         memset(&job, 0, sizeof(job));

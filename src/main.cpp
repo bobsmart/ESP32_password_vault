@@ -778,6 +778,53 @@ static void detail_type_cb(lv_event_t* e) {
     if (s_detail_i >= 0) type_credential(s_detail_i);
 }
 
+// per-field arrows: one value only, no TAB between them
+static void type_one_field(int idx, bool password) {
+    s_last_touch = millis();
+
+    const vault_entry_t* en = vault_get(idx);
+    if (!en) return;
+
+    const char* value = password ? en->pass : en->user;
+    const char* what  = password ? "password" : "username";
+
+    if (!value[0]) {
+        if (s_lbl_status) lv_label_set_text_fmt(s_lbl_status, "no %s stored", what);
+        return;
+    }
+
+    if (radio_is_wifi()) {
+        if (s_lbl_status) {
+            lv_label_set_text(s_lbl_status,
+                "Bluetooth is off - tap the " LV_SYMBOL_BLUETOOTH " button to switch modes");
+        }
+        return;
+    }
+    if (!ble_kbd_is_connected()) {
+        if (s_lbl_status) {
+            lv_label_set_text(s_lbl_status,
+                "Bluetooth: no host connected - pair 'CYD-Vault-KB' first");
+        }
+        return;
+    }
+
+    if (ble_kbd_type_text(value)) {
+        if (s_lbl_status) lv_label_set_text_fmt(s_lbl_status, "typing the %s", what);
+    } else if (s_lbl_status) {
+        lv_label_set_text(s_lbl_status, "Bluetooth busy, try again");
+    }
+}
+
+static void detail_type_user_cb(lv_event_t* e) {
+    (void)e;
+    if (s_detail_i >= 0) type_one_field(s_detail_i, false);
+}
+
+static void detail_type_pass_cb(lv_event_t* e) {
+    (void)e;
+    if (s_detail_i >= 0) type_one_field(s_detail_i, true);
+}
+
 // the arrow on a list row types that row
 static void list_type_cb(lv_event_t* e) {
     lv_event_stop_bubbling(e);          // do not also open the row
@@ -1059,8 +1106,16 @@ static void build_detail(void) {
     lv_obj_set_style_text_font(l1, &lv_font_montserrat_12, LV_PART_MAIN);
     lv_obj_align(l1, LV_ALIGN_TOP_LEFT, x, y);
 
+    // arrow for the username on its own
+    lv_obj_t* send_user = mk_button(s_scr_detail, LV_SYMBOL_RIGHT, SCR_W - 44, y - 2, 36, 24,
+                                    detail_type_user_cb, 0x66DD88);
+    if (lv_obj_get_child(send_user, 0)) {
+        lv_obj_set_style_text_font(lv_obj_get_child(send_user, 0),
+                                   &lv_font_montserrat_12, LV_PART_MAIN);
+    }
+
     s_lbl_d_user = lv_label_create(s_scr_detail);
-    lv_obj_set_width(s_lbl_d_user, SCR_W - 20);
+    lv_obj_set_width(s_lbl_d_user, SCR_W - 20 - 44);
     lv_label_set_long_mode(s_lbl_d_user, LV_LABEL_LONG_DOT);
     lv_obj_set_style_text_color(s_lbl_d_user, lv_color_hex(0xE8E8F0), LV_PART_MAIN);
     lv_obj_set_style_text_font(s_lbl_d_user, &lv_font_montserrat_14, LV_PART_MAIN);
@@ -1073,9 +1128,9 @@ static void build_detail(void) {
     lv_obj_set_style_text_font(l2, &lv_font_montserrat_12, LV_PART_MAIN);
     lv_obj_align(l2, LV_ALIGN_TOP_LEFT, x, y);
 
-    // the arrow types this credential into the paired host
-    lv_obj_t* send = mk_button(s_scr_detail, LV_SYMBOL_RIGHT, SCR_W - 44, y - 2, 36, 26,
-                               detail_type_cb, 0x66DD88);
+    // arrow for the password on its own
+    lv_obj_t* send = mk_button(s_scr_detail, LV_SYMBOL_RIGHT, SCR_W - 44, y - 2, 36, 24,
+                               detail_type_pass_cb, 0x66DD88);
     if (lv_obj_get_child(send, 0)) {
         lv_obj_set_style_text_font(lv_obj_get_child(send, 0), &lv_font_montserrat_12, LV_PART_MAIN);
     }
@@ -1095,14 +1150,22 @@ static void build_detail(void) {
     lv_obj_set_style_text_font(s_lbl_d_note, &lv_font_montserrat_12, LV_PART_MAIN);
     lv_obj_align(s_lbl_d_note, LV_ALIGN_TOP_LEFT, x, y);
 
-    mk_button(s_scr_detail, LV_SYMBOL_EYE_OPEN "  Reveal / hide", 8, SCR_H - 36, 160, 30,
+    mk_button(s_scr_detail, LV_SYMBOL_EYE_OPEN " Reveal", 8, SCR_H - 66, 148, 30,
               detail_reveal_cb, 0x00E5FF);
 
+    // both fields in one go: username, TAB, password
+    lv_obj_t* both = mk_button(s_scr_detail, LV_SYMBOL_RIGHT " user + TAB + pass",
+                               SCR_W - 156, SCR_H - 66, 148, 30, detail_type_cb, 0x00A0FF);
+    if (lv_obj_get_child(both, 0)) {
+        lv_obj_set_style_text_font(lv_obj_get_child(both, 0),
+                                   &lv_font_montserrat_12, LV_PART_MAIN);
+    }
+
     lv_obj_t* dhint = lv_label_create(s_scr_detail);
-    lv_label_set_text(dhint, "edit in the web UI");
+    lv_label_set_text(dhint, "arrow = one field, blue = both, edit in the web UI");
     lv_obj_set_style_text_color(dhint, lv_color_hex(0x666677), LV_PART_MAIN);
     lv_obj_set_style_text_font(dhint, &lv_font_montserrat_12, LV_PART_MAIN);
-    lv_obj_align(dhint, LV_ALIGN_BOTTOM_RIGHT, -8, -12);
+    lv_obj_align(dhint, LV_ALIGN_BOTTOM_LEFT, 8, -6);
 }
 
 
