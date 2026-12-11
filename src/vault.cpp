@@ -56,6 +56,17 @@ static uint8_t       s_mac_key[KEY_LEN];
 static vault_entry_t* s_entries    = nullptr;   // calloc'd: 16 KB would sit in .bss
 static int           s_count      = 0;
 static uint32_t      s_last_activity = 0;
+static char          s_last_error[64] = "ok";
+
+static void set_err(const char* msg) {
+    strncpy(s_last_error, msg ? msg : "", sizeof(s_last_error) - 1);
+    s_last_error[sizeof(s_last_error) - 1] = '\0';
+    Serial.printf("[VAULT] %s\n", s_last_error);
+}
+
+const char* vault_last_error(void) {
+    return s_last_error;
+}
 
 static vault_entry_t* entries(void) {
     if (!s_entries) {
@@ -272,6 +283,7 @@ bool vault_storage_begin(void) {
     }
 
     if (!s_sd_ok) {
+        set_err("no SD card mounted");
         Serial.println("[SD] no card mounted: the vault is unavailable until a FAT32 card is in");
         return false;
     }
@@ -333,7 +345,8 @@ void vault_lock(void) {
 // Save
 // -----------------------------------------------------------------------------
 bool vault_save(void) {
-    if (!s_unlocked || !s_sd_ok) return false;
+    if (!s_unlocked) { set_err("vault is locked"); return false; }
+    if (!s_sd_ok)    { set_err("no SD card mounted"); return false; }
 
     uint8_t* plain = NULL;
     size_t   plen  = serialise(&plain);
@@ -399,7 +412,7 @@ bool vault_save(void) {
     File f = SD.open(VAULT_FILE, FILE_WRITE);
     if (!f) {
         free(ct);
-        Serial.println("[VAULT] cannot open file for write");
+        set_err("cannot write the vault file");
         return false;
     }
 
@@ -420,9 +433,9 @@ bool vault_save(void) {
 // Create / unlock
 // -----------------------------------------------------------------------------
 bool vault_create(const char* master) {
-    if (!s_sd_ok) return false;
-    if (!master || strlen(master) < VAULT_MASTER_MIN) return false;
-    if (vault_exists()) return false;
+    if (!s_sd_ok) { set_err("no SD card mounted"); return false; }
+    if (!master || strlen(master) < VAULT_MASTER_MIN) { set_err("master password too short"); return false; }
+    if (vault_exists()) { set_err("a vault already exists on this card"); return false; }
 
     esp_fill_random(s_salt, SALT_LEN);
     s_iters = PBKDF2_ITERS;
@@ -439,18 +452,23 @@ bool vault_create(const char* master) {
 }
 
 bool vault_unlock(const char* master) {
-    if (!s_sd_ok || !master) return false;
+    if (!master) { set_err("no password given"); return false; }
+    if (!s_sd_ok) { set_err("no SD card mounted"); return false; }
+
+    if (!SD.exists(VAULT_FILE)) { set_err("no vault file on the card"); return false; }
 
     File f = SD.open(VAULT_FILE, FILE_READ);
     if (!f) {
-        Serial.println("[VAULT] no vault file");
+        set_err("cannot open the vault file");
         return false;
     }
 
     size_t size = f.size();
     if (size < OFF_DATA_V1 + BLOCK) {
         f.close();
-        Serial.printf("[VAULT] file too short (%u)\n", (unsigned)size);
+        char msg[48];
+        snprintf(msg, sizeof(msg), "vault file too short (%u bytes)", (unsigned)size);
+        set_err(msg);
         return false;
     }
 
@@ -470,7 +488,7 @@ bool vault_unlock(const char* master) {
     bool v2 = (memcmp(buf, VAULT_MAGIC_V2, 8) == 0);
     if (!v2 && memcmp(buf, VAULT_MAGIC_V1, 8) != 0) {
         free(buf);
-        Serial.println("[VAULT] bad magic");
+        set_err("vault file has an unknown format");
         return false;
     }
     const size_t off_data = v2 ? OFF_DATA_V2 : OFF_DATA_V1;
@@ -506,7 +524,7 @@ bool vault_unlock(const char* master) {
             free(buf);
             wipe(s_enc_key, sizeof(s_enc_key));
             wipe(s_mac_key, sizeof(s_mac_key));
-            Serial.println("[VAULT] test block did not decrypt - wrong master password");
+            set_err("wrong master password (test block did not decrypt)");
             return false;
         }
         Serial.println("[VAULT] test block decrypted: master password correct");
@@ -525,7 +543,7 @@ bool vault_unlock(const char* master) {
         free(buf);
         wipe(s_enc_key, sizeof(s_enc_key));
         wipe(s_mac_key, sizeof(s_mac_key));
-        Serial.println("[VAULT] authentication failed (wrong master password?)");
+        set_err("wrong master password or damaged file (HMAC mismatch)");
         return false;
     }
 
@@ -635,4 +653,12 @@ bool vault_remove(int idx) {
         return false;
     }
     return true;
+}
+
+bool vault_storage_retry(void) {
+    if (s_sd_ok) return true;
+
+    Serial.println("[SD] retrying mount");
+    s_sd_ok = false;
+    return vault_storage_begin();
 }

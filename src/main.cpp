@@ -353,13 +353,37 @@ static void refresh_status_texts(void) {
     }
 }
 
+static void build_unlock(void);
+static void refresh_unlock_screen(void);
+
+// Rebuild the unlock screen so its labels match the card: "Create vault" when the
+// card has no vault file, "Unlock vault" otherwise. Decided at build time before,
+// which left a device that booted without a card stuck on the wrong layout.
+static void refresh_unlock_screen(void) {
+    if (s_scr_unlock) {
+        lv_obj_del_async(s_scr_unlock);
+        s_scr_unlock = nullptr;
+    }
+    s_ta_master  = nullptr;
+    s_ta_confirm = nullptr;
+    build_unlock();
+    if (s_scr_unlock) lv_obj_add_flag(s_scr_unlock, LV_OBJ_FLAG_HIDDEN);
+}
+
 static void vault_button_cb(lv_event_t* e) {
     (void)e;
     s_last_touch = millis();
 
     if (!vault_storage_ok()) {
-        if (s_lbl_status) lv_label_set_text(s_lbl_status, "no SD card - vault unavailable");
-        return;
+        // a card inserted after boot is picked up here instead of requiring a reboot
+        if (!vault_storage_retry()) {
+            if (s_lbl_status) {
+                lv_label_set_text_fmt(s_lbl_status, "vault unavailable: %s",
+                                      vault_last_error());
+            }
+            return;
+        }
+        if (s_lbl_status) lv_label_set_text(s_lbl_status, "SD card mounted");
     }
 
     if (vault_is_unlocked()) {
@@ -367,6 +391,7 @@ static void vault_button_cb(lv_event_t* e) {
     } else {
         if (s_ta_master) lv_textarea_set_text(s_ta_master, "");
         if (s_ta_confirm) lv_textarea_set_text(s_ta_confirm, "");
+        refresh_unlock_screen();
         show_screen(s_scr_unlock);
     }
 }
@@ -389,6 +414,13 @@ static void primary_cb(lv_event_t* e) {
     (void)e;
     s_last_touch = millis();
 
+    if (!vault_storage_ok()) {
+        if (s_lbl_status) {
+            lv_label_set_text_fmt(s_lbl_status, "vault unavailable: %s", vault_last_error());
+        }
+        return;
+    }
+
     const char* master = s_ta_master ? lv_textarea_get_text(s_ta_master) : "";
     if (!master || strlen(master) < VAULT_MASTER_MIN) {
         if (s_lbl_status) {
@@ -405,13 +437,17 @@ static void primary_cb(lv_event_t* e) {
             return;
         }
         if (!vault_create(master)) {
-            if (s_lbl_status) lv_label_set_text(s_lbl_status, "could not create the vault (SD card?)");
+            if (s_lbl_status) {
+                lv_label_set_text_fmt(s_lbl_status, "create failed: %s", vault_last_error());
+            }
             return;
         }
         if (s_lbl_status) lv_label_set_text(s_lbl_status, "vault created");
     } else {
         if (!vault_unlock(master)) {
-            if (s_lbl_status) lv_label_set_text(s_lbl_status, "wrong master password");
+            if (s_lbl_status) {
+                lv_label_set_text_fmt(s_lbl_status, "unlock failed: %s", vault_last_error());
+            }
             return;
         }
         if (s_lbl_status) lv_label_set_text(s_lbl_status, "unlocked");

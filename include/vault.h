@@ -83,6 +83,12 @@ bool vault_change_master(const char* new_master);
 // Diagnostics
 uint32_t vault_iterations(void);
 
+// Human-readable reason for the last failure ("ok" when there was none)
+const char* vault_last_error(void);
+
+// Retry mounting the card (used when one is inserted after boot)
+bool vault_storage_retry(void);
+
 // Idle tracking for the auto-lock: any interaction (touch or an authenticated web
 // request) calls vault_touch(); the UI locks the vault when vault_idle_ms() exceeds
 // its threshold.
