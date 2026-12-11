@@ -1636,8 +1636,36 @@ void setup(void) {
             Serial.printf("[NVS] %u used, %u free, %u entries (%u namespaces)\n",
                           (unsigned)st.used_entries, (unsigned)st.free_entries,
                           (unsigned)st.total_entries, (unsigned)st.namespace_count);
-            if (st.free_entries < 20) {
+            if (st.free_entries < 40) {
                 Serial.println("[NVS] WARNING: almost full - settings may fail to save");
+            }
+
+            // which namespaces hold the entries (bounded output)
+            struct { char name[16]; int count; } ns[8];
+            int ns_count = 0;
+            nvs_iterator_t it = nullptr;
+            esp_err_t err = nvs_entry_find("nvs", nullptr, NVS_TYPE_ANY, &it);
+            while (err == ESP_OK && it) {
+                nvs_entry_info_t info;
+                nvs_entry_info(it, &info);
+
+                int slot = -1;
+                for (int i = 0; i < ns_count; i++) {
+                    if (strcmp(ns[i].name, info.namespace_name) == 0) { slot = i; break; }
+                }
+                if (slot < 0 && ns_count < 8) {
+                    slot = ns_count++;
+                    snprintf(ns[slot].name, sizeof(ns[slot].name), "%s", info.namespace_name);
+                    ns[slot].count = 0;
+                }
+                if (slot >= 0) ns[slot].count++;
+
+                err = nvs_entry_next(&it);
+            }
+            nvs_release_iterator(it);
+
+            for (int i = 0; i < ns_count; i++) {
+                Serial.printf("[NVS]   %-14s %d entries\n", ns[i].name, ns[i].count);
             }
         }
     }

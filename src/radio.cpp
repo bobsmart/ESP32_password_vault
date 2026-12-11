@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 #include <Preferences.h>
+#include <nvs.h>
 
 #define RADIO_NS   "cydvault"
 #define RADIO_KEY  "radio"
@@ -26,6 +27,34 @@ void radio_load(void) {
     Serial.printf("[RADIO] mode from NVS: %s\n", radio_mode_name());
 }
 
+// The 20 KB default NVS partition fills up (PHY calibration + the Arduino WiFi
+// namespace + our settings). Erase the copies this project does not use before
+// giving up: WiFi credentials are kept in our own namespace, which is why
+// WiFi.persistent(false) is set, and the device restarts right after anyway.
+static bool reclaim_nvs_space(void) {
+    bool freed = false;
+    nvs_handle_t h;
+
+    if (nvs_open("nvs.net80211", NVS_READWRITE, &h) == ESP_OK) {
+        if (nvs_erase_all(h) == ESP_OK && nvs_commit(h) == ESP_OK) {
+            Serial.println("[NVS] freed the Arduino WiFi namespace");
+            freed = true;
+        }
+        nvs_close(h);
+    }
+
+    return freed;
+}
+
+static void log_nvs(const char* tag) {
+    nvs_stats_t st;
+    if (nvs_get_stats(NULL, &st) == ESP_OK) {
+        Serial.printf("[NVS] %s: %u used, %u free of %u entries\n", tag,
+                      (unsigned)st.used_entries, (unsigned)st.free_entries,
+                      (unsigned)st.total_entries);
+    }
+}
+
 bool radio_switch_to(radio_mode_t mode) {
     Preferences prefs;
     if (!prefs.begin(RADIO_NS, false)) {
@@ -34,6 +63,16 @@ bool radio_switch_to(radio_mode_t mode) {
     }
 
     size_t written = prefs.putUChar(RADIO_KEY, (uint8_t)mode);
+
+    if (written == 0) {
+        // Out of room: make some, then try once more.
+        log_nvs("before reclaim");
+        prefs.end();
+        if (reclaim_nvs_space() && prefs.begin(RADIO_NS, false)) {
+            written = prefs.putUChar(RADIO_KEY, (uint8_t)mode);
+            log_nvs("after reclaim");
+        }
+    }
     prefs.end();
 
     if (written == 0) {

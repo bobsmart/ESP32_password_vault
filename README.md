@@ -136,6 +136,39 @@ while you are editing.
 > the air unencrypted — use the access-point mode or the touchscreen for that. This is a LAN
 > appliance, not an internet service; do not port-forward it.
 
+## Flash layout and the NVS budget
+
+`partitions_cyd.csv` (custom, because the default starves NVS):
+
+| Partition | Offset | Size | Why |
+| :--- | :--- | :--- | :--- |
+| nvs | 0x9000 | 84 KB | 21 pages, ~2600 entries. The default 20 KB fills up with PHY calibration blobs + the Arduino WiFi namespace + our settings, after which writes fail — `phy_init: store_cal_data… (0x1105)` and *"mode not saved (NVS full?)"* are the same symptom |
+| otadata | 0x1E000 | 8 KB | |
+| app0 | 0x20000 | 3 MB | must start on a 0x10000 boundary, which is why the NVS growth pushes it here |
+| coredump | 0x320000 | 64 KB | |
+
+There is **no SPIFFS partition**: the vault lives on the SD card, so that space belongs to NVS.
+
+Because the layout changed, the **first flash after this must be a full write**:
+
+```bash
+pio run -t erase && pio run -t upload     # erase clears NVS: WiFi credentials and the
+                                          # radio mode are re-entered, the vault on SD is untouched
+```
+
+`radio_switch_to()` also frees space before giving up: if the mode cannot be written, it erases the
+`nvs.net80211` namespace (this project keeps WiFi credentials itself, which is what
+`WiFi.persistent(false)` is for), retries once, and only then reports failure.
+
+At boot the partition is accounted for, namespace by namespace:
+
+```
+[NVS] 61 used, 2549 free, 2610 entries (3 namespaces)
+[NVS]   cydvault       4 entries
+[NVS]   nvs.net80211   12 entries
+[NVS]   phy            45 entries
+```
+
 ## Heap budget (WiFi mode)
 
 The ESP32 has no PSRAM here and the WiFi stack asks for roughly 90 KB *contiguous* when its
