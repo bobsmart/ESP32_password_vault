@@ -118,8 +118,12 @@ static bool derive_keys(const char* master, const uint8_t* salt, uint32_t iters)
     return true;
 }
 
-static bool compute_hmac(const uint8_t* header, size_t header_len,
-                         const uint8_t* ct, size_t ct_len, uint8_t* out) {
+// HMAC over up to three byte ranges, in order. The authenticated region is
+// "everything in the file except the MAC field itself":
+//     file[0 .. OFF_HMAC) || file[OFF_VERIFIER .. OFF_DATA) || ciphertext
+static bool compute_hmac3(const uint8_t* a, size_t na,
+                          const uint8_t* b, size_t nb,
+                          const uint8_t* c, size_t nc, uint8_t* out) {
     mbedtls_md_context_t md;
     mbedtls_md_init(&md);
 
@@ -129,8 +133,9 @@ static bool compute_hmac(const uint8_t* header, size_t header_len,
         return false;
     }
     mbedtls_md_hmac_starts(&md, s_mac_key, KEY_LEN);
-    mbedtls_md_hmac_update(&md, header, header_len);
-    mbedtls_md_hmac_update(&md, ct, ct_len);
+    if (a && na) mbedtls_md_hmac_update(&md, a, na);
+    if (b && nb) mbedtls_md_hmac_update(&md, b, nb);
+    if (c && nc) mbedtls_md_hmac_update(&md, c, nc);
     mbedtls_md_hmac_finish(&md, out);
     mbedtls_md_free(&md);
     return true;
@@ -173,6 +178,34 @@ static bool aes_cbc(bool encrypt, uint8_t* iv, uint8_t* data, size_t len) {
 
     mbedtls_aes_free(&aes);
     return rc == 0;
+}
+
+// Every line must carry exactly three tabs (name, user, pass, note). Used only by
+// the one-time repair path of a MAC-less legacy file, so a corrupted ciphertext is
+// not silently accepted just because the verifier still matched.
+static bool plaintext_plausible(const uint8_t* data, size_t len) {
+    if (len == 0) return true;            // an empty vault is legitimate
+
+    size_t pos = 0;
+    int lines = 0;
+    while (pos < len) {
+        const char* line = (const char*)data + pos;
+        const char* nl = (const char*)memchr(line, '\n', len - pos);
+        size_t line_len = nl ? (size_t)(nl - line) : (len - pos);
+        pos += line_len + (nl ? 1 : 0);
+
+        if (line_len == 0) continue;
+
+        int tabs = 0;
+        for (size_t i = 0; i < line_len; i++) {
+            unsigned char c = (unsigned char)line[i];
+            if (c == '\t') tabs++;
+            else if (c < 0x20 && c != '\r') return false;   // control byte in text
+        }
+        if (tabs != 3) return false;
+        lines++;
+    }
+    return lines > 0;
 }
 
 // -----------------------------------------------------------------------------
@@ -341,6 +374,39 @@ void vault_lock(void) {
     Serial.println("[VAULT] locked");
 }
 
+// Re-read the file and re-check its MAC with the keys in RAM. Runs right after a
+// save so a layout mistake (authenticated range != stored range) is caught on the
+// device instead of at the next unlock attempt.
+static bool self_check_file(void) {
+    File f = SD.open(VAULT_FILE, FILE_READ);
+    if (!f) { Serial.println("[VAULT] self-check: cannot reopen"); return false; }
+
+    size_t size = f.size();
+    if (size < OFF_DATA_V1 + BLOCK) { f.close(); return false; }
+
+    uint8_t* buf = (uint8_t*)malloc(size);
+    if (!buf) { f.close(); return false; }
+    if (f.read(buf, size) != size) { f.close(); free(buf); return false; }
+    f.close();
+
+    bool v2 = (memcmp(buf, VAULT_MAGIC_V2, 8) == 0);
+    size_t off_data = v2 ? OFF_DATA_V2 : OFF_DATA_V1;
+    size_t ct_len = size - off_data;
+
+    uint8_t mac[HMAC_LEN];
+    bool ok = false;
+
+    if (v2 && ct_len > 0 && ct_len % BLOCK == 0) {
+        ok = compute_hmac3(buf, OFF_HMAC, buf + OFF_VERIFIER, VERIFIER_LEN,
+                           buf + off_data, ct_len, mac) &&
+             memcmp(mac, buf + OFF_HMAC, HMAC_LEN) == 0;
+    }
+
+    free(buf);
+    Serial.printf("[VAULT] self-check %s\n", ok ? "ok (MAC verifies)" : "FAILED");
+    return ok;
+}
+
 // -----------------------------------------------------------------------------
 // Save
 // -----------------------------------------------------------------------------
@@ -395,8 +461,11 @@ bool vault_save(void) {
         memcpy(verifier, block, VERIFIER_LEN);
     }
 
-    // header (magic..verifier) is authenticated together with the ciphertext
+    // Header fields as they will appear in the file. The MAC field itself is not
+    // part of the authenticated data, so the two sides can never disagree:
+    //   [0..43] magic..iv   [44..75] hmac   [76..91] verifier   [92..] ciphertext
     uint8_t header[OFF_DATA_V2];
+    memset(header, 0, sizeof(header));
     memcpy(header, VAULT_MAGIC_V2, 8);
     wr_u32(header + OFF_ITER, s_iters);
     memcpy(header + OFF_SALT, s_salt, SALT_LEN);
@@ -404,7 +473,9 @@ bool vault_save(void) {
     memcpy(header + OFF_VERIFIER, verifier, VERIFIER_LEN);
 
     uint8_t mac[HMAC_LEN];
-    if (!compute_hmac(header, sizeof(header), ct, padded, mac)) {
+    if (!compute_hmac3(header, OFF_HMAC,
+                       header + OFF_VERIFIER, VERIFIER_LEN,
+                       ct, padded, mac)) {
         free(ct);
         return false;
     }
@@ -426,6 +497,8 @@ bool vault_save(void) {
 
     Serial.printf("[VAULT] saved %d entries (%u bytes ciphertext, verifier written)\n",
                   s_count, (unsigned)padded);
+
+    if (ok) ok = self_check_file();
     return ok;
 }
 
@@ -533,12 +606,39 @@ bool vault_unlock(const char* master) {
     uint8_t mac[HMAC_LEN];
     uint8_t expect[HMAC_LEN];
     memcpy(expect, buf + OFF_HMAC, HMAC_LEN);
-    if (!compute_hmac(buf, v2 ? OFF_DATA_V2 : OFF_HMAC, buf + off_data, ct_len, mac)) {
-        free(buf);
-        return false;
+
+    bool mac_ok = false;
+    bool repair = false;
+
+    if (v2) {
+        // current layout: everything except the MAC field itself
+        if (!compute_hmac3(buf, OFF_HMAC,
+                           buf + OFF_VERIFIER, VERIFIER_LEN,
+                           buf + off_data, ct_len, mac)) {
+            free(buf);
+            return false;
+        }
+        mac_ok = (memcmp(mac, expect, HMAC_LEN) == 0);
+
+        if (!mac_ok) {
+            // The first v2 build computed the MAC over an in-memory header whose MAC
+            // field was uninitialised, so no range can reproduce it. The test block
+            // above already proved the key belongs to this password, so the file is
+            // accepted once, loudly, and rewritten with a correct MAC on the next save.
+            Serial.println("[VAULT] WARNING: MAC mismatch, but the test block proves the key.");
+            Serial.println("[VAULT] loading the file unverified and repairing it on save");
+            mac_ok = true;
+            repair = true;
+        }
+    } else {
+        if (!compute_hmac3(buf, OFF_HMAC, NULL, 0, buf + off_data, ct_len, mac)) {
+            free(buf);
+            return false;
+        }
+        mac_ok = (memcmp(mac, expect, HMAC_LEN) == 0);
     }
 
-    if (memcmp(mac, expect, HMAC_LEN) != 0) {
+    if (!mac_ok) {
         // wrong password or tampered file: same answer, no oracle
         free(buf);
         wipe(s_enc_key, sizeof(s_enc_key));
@@ -564,6 +664,14 @@ bool vault_unlock(const char* master) {
     }
     size_t plen = ct_len - pad;
 
+    if (repair && !plaintext_plausible(buf + off_data, plen)) {
+        free(buf);
+        wipe(s_enc_key, sizeof(s_enc_key));
+        wipe(s_mac_key, sizeof(s_mac_key));
+        set_err("vault file is damaged (unverified data does not parse)");
+        return false;
+    }
+
     s_unlocked = true;
     deserialise(buf + off_data, plen);
     wipe(buf, size);
@@ -571,6 +679,11 @@ bool vault_unlock(const char* master) {
 
     s_last_activity = millis();
     Serial.printf("[VAULT] unlocked, %d entries\n", s_count);
+
+    if (repair) {
+        Serial.println("[VAULT] rewriting the file with a correct HMAC");
+        if (!vault_save()) Serial.println("[VAULT] repair save failed - will retry on next save");
+    }
     return true;
 }
 

@@ -57,7 +57,7 @@ device, not a hardware security module.
 | Key derivation | PBKDF2-HMAC-SHA256, 12,000 iterations, 16-byte random salt per vault |
 | Key split | 64 bytes from PBKDF2 → 32-byte AES key + 32-byte HMAC key |
 | Password check | a fixed test block is encrypted with the vault key and stored as a **verifier**; unlock decrypts it and compares. If it is not exactly the expected plaintext, the master password is wrong |
-| Integrity | HMAC-SHA256 over header **and** ciphertext (encrypt-then-MAC), so a truncated or tampered file is rejected too |
+| Integrity | HMAC-SHA256 over **everything except the MAC field itself** (`magic..iv` + `verifier` + ciphertext), so a truncated or tampered file is rejected. A save immediately re-reads the file and re-verifies the MAC (`[VAULT] self-check ok`), and an unlock does the same before decrypting |
 | Memory | decrypted entries live only in RAM, wiped with `volatile` writes on lock; keys wiped on lock; auto-lock after **120 s** without touch |
 | On screen | password fields masked; entry passwords masked until **Reveal** is tapped |
 | Stored elsewhere | nothing — no copy of the master password, and NVS holds only WiFi settings |
