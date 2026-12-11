@@ -136,6 +136,31 @@ while you are editing.
 > the air unencrypted — use the access-point mode or the touchscreen for that. This is a LAN
 > appliance, not an internet service; do not port-forward it.
 
+## Heap budget (WiFi mode)
+
+The ESP32 has no PSRAM here and the WiFi stack asks for roughly 90 KB *contiguous* when its
+interface comes up. Two rules keep the join working:
+
+1. **Bring WiFi up first.** `setup()` calls `WiFi.mode(WIFI_STA)` before the SD driver, LVGL and
+   the screens run, so the big block is taken from an otherwise empty heap. Allocating it later
+   fails with plenty of bytes free but no single block large enough.
+2. **Give memory back.** LVGL draws into two 10-line buffers (12.8 KB total, not 25.6), its pool is
+   32 KB, and the 16 KB entry table is `free()`d on lock rather than just wiped.
+
+`[MEM]` lines at each boot stage plus `[WIFI] begin: heap …` make the budget visible:
+
+```
+[MEM] boot                     free 224512  largest 110580
+[MEM] after WiFi.mode(STA)     free 131072  largest  44564
+[MEM] after lvgl_init          free 118272  largest  38908
+[MEM] after SD mount           free 110344  largest  35828
+[MEM] after screens            free 108240  largest  35828
+[WIFI] attempt 1/3 -> 'skynet' (heap 105912)
+```
+
+If the setup AP cannot be started for lack of memory, the device now says so and stays offline
+instead of panicking inside `ieee80211_hostap_attach`.
+
 ## Why the touch panel is bit-banged
 
 On this board the display sits on **HSPI** and the touch controller on **VSPI** — and the microSD

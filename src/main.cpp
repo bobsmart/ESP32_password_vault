@@ -17,6 +17,7 @@
 // =============================================================================
 
 #include <Arduino.h>
+#include <WiFi.h>
 #include <lvgl.h>
 
 #include "LGFX_CYD.h"
@@ -721,7 +722,6 @@ static void unlock_back_cb(lv_event_t* e) {
     if (s_ta_confirm) lv_textarea_set_text(s_ta_confirm, "");
     if (radio_is_wifi()) {
         web_ui_begin();      // management UI on port 80, both AP and station mode
-        mem_log("after web_ui_begin");
     }
 
     refresh_status_texts();
@@ -1720,6 +1720,8 @@ static void mem_log(const char* tag) {
                   (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
 }
 
+static void mem_log(const char* tag);
+
 static void lvgl_init(void) {
     tft.init();
     tft.setRotation(LCD_ROTATION);
@@ -1763,6 +1765,16 @@ void setup(void) {
     radio_load();
     mem_log("boot");
 
+    // Bring the WiFi driver up while the heap is still one large block. It wants
+    // ~90 KB contiguous; allocating that after the SD driver, LVGL and the screens
+    // have scattered the heap is how a join ends up failing with plenty of bytes
+    // free but no block big enough.
+    if (radio_is_wifi()) {
+        WiFi.persistent(false);
+        WiFi.mode(WIFI_STA);
+        mem_log("after WiFi.mode(STA)");
+    }
+
     // ---- storage ----
     // Display and touch buses are owned by LovyanGFX, so bring it up first and let
     // the SD driver have its own SPI instance afterwards.
@@ -1799,6 +1811,7 @@ void setup(void) {
     // so only the mode stored in NVS is started (see include/radio.h).
     if (radio_is_wifi()) {
         web_ui_begin();      // management UI on port 80, both AP and station mode
+        mem_log("after web_ui_begin");
 
         // associate on core 0: three attempts can take 20+ s, which must not freeze LVGL
         xTaskCreatePinnedToCore([](void*) {
