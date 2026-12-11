@@ -67,7 +67,9 @@ void radio_nvs_housekeeping(void) {
                   (unsigned)st.used_entries, (unsigned)st.free_entries,
                   (unsigned)st.total_entries);
 
-    if (st.free_entries >= 60) return;      // room enough, leave everything alone
+    // Bond keys are stored on pairing: keep plenty of room so a bond does not fail
+    // with 'E NIMBLE_NVS: NVS write operation failed'.
+    if (st.free_entries >= 180) return;
 
     static const char* junk[] = { "nvs.net80211", "cydmedia", "cydnet" };
     for (size_t i = 0; i < sizeof(junk) / sizeof(junk[0]); i++) {

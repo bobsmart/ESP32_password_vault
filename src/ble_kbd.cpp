@@ -40,6 +40,13 @@ class ServerCallbacks : public NimBLEServerCallbacks {
         Serial.printf("[BT] host connected: %s mtu %u encrypted %s bonded %s\n",
                       info.getAddress().toString().c_str(), (unsigned)info.getMTU(),
                       info.isEncrypted() ? "yes" : "no", info.isBonded() ? "yes" : "no");
+
+        // Nothing in the HID service marks an attribute as requiring encryption, so
+        // NimBLE never initiates pairing on its own and the link stays unencrypted -
+        // hosts then refuse to subscribe to the input report. Ask for it explicitly.
+        int rc = 0;
+        bool pairing = NimBLEDevice::startSecurity(info.getConnHandle(), &rc);
+        Serial.printf("[BT] pairing request sent: %s (rc %d)\n", pairing ? "yes" : "no", rc);
     }
 
     void onAuthenticationComplete(NimBLEConnInfo& info) override {
@@ -155,7 +162,9 @@ static void kb_task(void* arg) {
         } else {
             // the host may still be discovering services: wait (briefly) for the
             // notification subscription instead of dropping the keystrokes
-            for (int i = 0; i < 100 && s_connected && !s_subscribed; i++) {
+            // first connect: pairing + service discovery + CCCD write can take a few
+            // seconds, so wait rather than dropping the keystrokes
+            for (int i = 0; i < 300 && s_connected && !s_subscribed; i++) {
                 vTaskDelay(pdMS_TO_TICKS(20));
             }
             if (!s_subscribed) {
@@ -191,12 +200,13 @@ void ble_kbd_begin(const char* name) {
     NimBLEDevice::init(name ? name : "CYD-Vault-KB");
     NimBLEDevice::setMTU(64);
 
-    // LE Secure Connections, Just Works (no display, no keypad), but **no bonding**:
-    // storing bond keys needs NVS space this board does not have spare, and a failed
-    // bond leaves the link unencrypted - hosts then discard every HID report, so the
-    // keyboard "types nothing" while the log looks perfect. Pairing per connection
-    // costs the host one confirmation and needs no NVS.
-    NimBLEDevice::setSecurityAuth(false, false, true);
+    // LE Secure Connections, Just Works (no display, no keypad) **with bonding**:
+    //  - without bonding the host cannot re-encrypt on reconnect, so it has to be
+    //    forgotten and re-paired every time,
+    //  - and an unencrypted link makes hosts refuse to subscribe to HID reports.
+    // Bond keys do need NVS space, which is why setup() frees the namespaces this
+    // firmware does not own before the radio starts (see radio_nvs_housekeeping()).
+    NimBLEDevice::setSecurityAuth(true, false, true);
     NimBLEDevice::setSecurityIOCap(BLE_HS_IO_NO_INPUT_OUTPUT);
 
     s_server = NimBLEDevice::createServer();
@@ -214,6 +224,8 @@ void ble_kbd_begin(const char* name) {
     s_hid->setPnp(0x02, 0x0E5E, 0x0001, 0x0001);   // sig (USB), vendor, product, version
     s_hid->setHidInfo(0x00, 0x02);                // country 0, normally connectable
     s_hid->setReportMap((uint8_t*)kHidReportMap, HID_REPORT_MAP_LEN);
+
+    s_hid->setBatteryLevel(100);
 
     s_input = s_hid->getInputReport(0);
     s_boot  = s_hid->getBootInput();
@@ -247,7 +259,9 @@ void ble_kbd_begin(const char* name) {
 
     xTaskCreatePinnedToCore(kb_task, "btkbd", 4096, nullptr, 2, nullptr, 0);
 
-    Serial.printf("[BT] advertising as '%s' (HID keyboard)\n", name ? name : "CYD-Vault-KB");
+    Serial.printf("[BT] advertising as '%s' (HID keyboard), address %s\n",
+                  name ? name : "CYD-Vault-KB",
+                  NimBLEDevice::getAddress().toString().c_str());
 
     // BLE shares the radio and the heap with WiFi: keep an eye on what is left
     uint32_t heap = ESP.getFreeHeap();
