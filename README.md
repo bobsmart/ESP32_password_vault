@@ -34,6 +34,29 @@ or at `http://192.168.4.1/` in AP mode. Nothing to install; it works from a phon
 | `/lock` | lock the vault and drop the browser session |
 | `/wifi` | network mode toggle (stay an AP / rejoin the saved network), scan and join, rename/re-key the access point, forget the saved network |
 
+### Import / export
+
+`/import` (linked from the vault page and from settings) moves entries in and out of the vault:
+
+| Route | What it does |
+| :--- | :--- |
+| `GET /export.csv` | streams `name,username,password,note`, RFC 4180 quoted |
+| `GET /export.json` | streams an array of `{name,username,password,note}` objects |
+| `GET /import` | paste box plus the download links |
+| `POST /import` | parses CSV or JSON (auto-detected) and appends, saving once |
+
+The parsers are plain C (`src/vault_port.cpp`) and are tested on the host under ASan/UBSan:
+
+```bash
+g++ -std=gnu++17 -fsanitize=address,undefined -Iinclude \
+    test/host/vault_port_test.cpp src/vault_port.cpp -o /tmp/vp && /tmp/vp
+```
+
+They accept RFC 4180 quoting (`""`, commas and newlines inside quotes), CRLF, blank lines, an
+optional header row, extra columns, and both `username`/`user`/`login` and `notes`/`comment` JSON
+keys. Exports are **plaintext** — they are produced from the unlocked vault in RAM and should be
+deleted after use. Import is capped by the vault's 64-entry limit.
+
 The web UI now mirrors the device's own screens one-for-one: everything the touchscreen can do
 can also be done from a browser, including changing the master password and switching between
 AP-only and station mode.

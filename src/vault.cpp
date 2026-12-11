@@ -983,6 +983,31 @@ bool vault_pin_unlock(const char* pin) {
     return opened;
 }
 
+int vault_import_append(const vault_entry_t* entries, int n) {
+    if (!s_unlocked) { set_err("unlock the vault first"); return 0; }
+    if (!entries || n <= 0) { set_err("nothing to import"); return 0; }
+
+    int added = 0;
+    for (int i = 0; i < n; i++) {
+        if (s_count >= VAULT_MAX_ENTRIES) break;
+        s_entries[s_count] = entries[i];
+        s_entries[s_count].name[sizeof(s_entries[0].name) - 1] = '\0';
+        s_entries[s_count].user[sizeof(s_entries[0].user) - 1] = '\0';
+        s_entries[s_count].pass[sizeof(s_entries[0].pass) - 1] = '\0';
+        s_entries[s_count].note[sizeof(s_entries[0].note) - 1] = '\0';
+        s_count++;
+        added++;
+    }
+
+    if (added && !vault_save()) {
+        set_err("import could not be written");
+        return 0;
+    }
+
+    Serial.printf("[VAULT] imported %d of %d entries (%d stored)\n", added, n, s_count);
+    return added;
+}
+
 bool vault_change_master(const char* new_master) {
     if (!s_unlocked) { set_err("vault is locked"); return false; }
     if (!new_master || strlen(new_master) < VAULT_MASTER_MIN) {

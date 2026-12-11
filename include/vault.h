@@ -77,6 +77,10 @@ bool vault_update(int idx, const vault_entry_t* e);
 bool vault_remove(int idx);
 bool vault_save(void);
 
+// Append already-parsed entries (import) and write the file once.
+// Returns how many were stored; stops at VAULT_MAX_ENTRIES.
+int  vault_import_append(const vault_entry_t* entries, int n);
+
 // Change the master password: re-derives keys, re-encrypts with a new salt + IV
 bool vault_change_master(const char* new_master);
 

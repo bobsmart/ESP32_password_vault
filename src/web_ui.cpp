@@ -1,4 +1,5 @@
 #include "web_ui.h"
+#include "vault_port.h"
 #include "vault.h"
 #include "wifi_portal.h"
 
@@ -218,7 +219,10 @@ static void page_list(void) {
              "</div></div>";
     }
 
-    p += "<p><a class='btn' href='/new" + qs() + "'>+ New entry</a></p></body></html>";
+    p += "<p><a class='btn' href='/new" + qs() + "'>+ New entry</a> "
+         "<a class='btn grey' href='/import" + qs() + "'>Import / export</a> "
+         "<a class='btn grey' href='/export.csv" + qs() + "'>CSV</a> "
+         "<a class='btn grey' href='/export.json" + qs() + "'>JSON</a></p></body></html>";
     s_srv.send(200, "text/html", p);
 }
 
@@ -422,6 +426,9 @@ static void page_settings(const char* msg, bool ok) {
            "6 digits: PBKDF2 with 20 000 rounds slows each guess, and five wrong attempts "
            "delete the PIN file. Changing the master password clears it too.</p>");
 
+    p += F("<h2>Import / export</h2><p>"
+           "<a class='btn' href='/import'>Import or download CSV / JSON</a></p>");
+
     p += F("<h2>Lock</h2><form method='POST' action='/lock'>");
     p += token_field();
     p += F("<button class='btn red' type='submit'>Lock the vault</button></form>");
@@ -495,6 +502,163 @@ static void handle_settings_pin_remove(void) {
         return;
     }
     page_settings("Unlock PIN removed - master password only", true);
+}
+
+// -----------------------------------------------------------------------------
+// Import / export (CSV and JSON)
+//
+// Export streams one row at a time so a full vault never has to sit in a single
+// String; import parses into a heap buffer, then appends and saves once.
+// -----------------------------------------------------------------------------
+static void export_csv(void) {
+    int n = vault_count();
+    Serial.printf("[WEB] GET /export.csv (%d entries)\n", n);
+
+    s_srv.setContentLength(CONTENT_LENGTH_UNKNOWN);
+    s_srv.sendHeader("Content-Disposition", "attachment; filename=\"vault.csv\"");
+    s_srv.send(200, "text/csv", "");
+    s_srv.sendContent("name,username,password,note\r\n");
+
+    for (int i = 0; i < n; i++) {
+        const vault_entry_t* e = vault_get(i);
+        if (!e) break;
+        char row[640];
+        int len = vport_format_csv_row(e, row, sizeof(row));
+        if (len < 0) break;
+        String line(row);
+        line += "\r\n";
+        s_srv.sendContent(line);
+    }
+    s_srv.sendContent("");          // end the chunked response
+}
+
+static void export_json(void) {
+    int n = vault_count();
+    Serial.printf("[WEB] GET /export.json (%d entries)\n", n);
+
+    s_srv.setContentLength(CONTENT_LENGTH_UNKNOWN);
+    s_srv.sendHeader("Content-Disposition", "attachment; filename=\"vault.json\"");
+    s_srv.send(200, "application/json", "");
+    s_srv.sendContent("[\n");
+
+    for (int i = 0; i < n; i++) {
+        const vault_entry_t* e = vault_get(i);
+        if (!e) break;
+        char row[768];
+        int len = vport_format_json_row(e, row, sizeof(row));
+        if (len < 0) break;
+        String line(row);
+        line += (i + 1 < n) ? ",\n" : "\n";
+        s_srv.sendContent(line);
+    }
+    s_srv.sendContent("]\n");
+    s_srv.sendContent("");
+}
+
+static void handle_export_csv(void) {
+    if (!session_ok()) { redirect("/"); return; }
+    export_csv();
+}
+
+static void handle_export_json(void) {
+    if (!session_ok()) { redirect("/"); return; }
+    export_json();
+}
+
+static const char* IMPORT_FORM =
+    "<h2>Import</h2>"
+    "<form method='POST' action='/import'>%TOKEN%"
+    "<p class='user'>Paste a CSV with the columns name,username,password,note "
+    "(a header row is optional) or a JSON array such as "
+    "<code>[{\"name\":\"GitHub\",\"username\":\"me\",\"password\":\"x\",\"note\":\"\"}]</code>. "
+    "The format is detected automatically.</p>"
+    "<textarea name='data' rows='10' spellcheck='false' "
+    "placeholder='name,username,password,note&#10;GitHub,octocat,hunter2,work'></textarea>"
+    "<p><button type='submit'>Import</button> "
+    "<a class='btn grey' href='/%Q%'>Cancel</a></p></form>";
+
+static String import_form(void) {
+    String p = head("Import");
+    p += nav(true);
+    p += F("<h1>Import / export</h1>");
+    p += "<div class='card'><div class='row'><div class='name'>Export</div>"
+         "<div class='user'>";
+    p += String(vault_count());
+    p += F(" entries</div></div><p>"
+           "<a class='btn' href='/export.csv'>Download CSV</a> "
+           "<a class='btn' href='/export.json'>Download JSON</a></p>"
+           "<p class='user'>Both files are produced in RAM from the unlocked vault and are "
+           "plaintext: treat them like the passwords themselves and delete them after use.</p></div>");
+
+    String f = IMPORT_FORM;
+    f.replace("%TOKEN%", token_field());
+    f.replace("%Q%", qs());
+    p += f;
+    p += F("</body></html>");
+    return p;
+}
+
+static void handle_import_page(void) {
+    if (!session_ok()) { redirect("/"); return; }
+    s_srv.send(200, "text/html", import_form());
+}
+
+static void handle_import_post(void) {
+    if (!session_ok()) { redirect("/"); return; }
+
+    String text = s_srv.arg("data");
+    if (!text.length()) text = s_srv.arg("plain");     // raw POST from curl & co
+    if (!text.length()) {
+        String p = head("Import");
+        p += nav(true);
+        p += F("<h1>Import</h1><div class='msg err'>nothing to import - paste some "
+               "text or POST the file body</div>");
+        p += F("<p><a class='btn grey' href='/import'>Back</a></p></body></html>");
+        s_srv.send(400, "text/html", p);
+        return;
+    }
+
+    vault_entry_t* tmp = (vault_entry_t*)calloc(VAULT_MAX_ENTRIES, sizeof(vault_entry_t));
+    if (!tmp) {
+        s_srv.send(500, "text/plain", "out of memory");
+        return;
+    }
+
+    bool json = vport_looks_like_json(text.c_str());
+    int parsed = json ? vport_parse_json(text.c_str(), tmp, VAULT_MAX_ENTRIES)
+                      : vport_parse_csv(text.c_str(), tmp, VAULT_MAX_ENTRIES);
+
+    Serial.printf("[WEB] POST /import %s, %u bytes -> %d entries\n",
+                  json ? "json" : "csv", (unsigned)text.length(), parsed);
+
+    int added = 0;
+    if (parsed > 0) added = vault_import_append(tmp, parsed);
+    free(tmp);
+
+    String p = head("Import");
+    p += nav(true);
+    p += F("<h1>Import</h1>");
+
+    if (parsed < 0) {
+        p += F("<div class='msg err'>The input is neither CSV nor JSON. Expecting columns "
+               "name,username,password,note or an array of objects.</div>");
+    } else if (parsed == 0) {
+        p += F("<div class='msg err'>No entries found in that text.</div>");
+    } else {
+        p += "<div class='msg ok'>Imported ";
+        p += String(added);
+        p += F(" of ");
+        p += String(parsed);
+        p += F(" entries.</div>");
+        if (added < parsed) {
+            p += F("<div class='msg err'>The vault is full: 64 entries maximum, nothing "
+                   "beyond that was stored.</div>");
+        }
+    }
+
+    p += F("<p><a class='btn' href='/'>Vault</a> "
+           "<a class='btn grey' href='/import'>Import again</a></p></body></html>");
+    s_srv.send(200, "text/html", p);
 }
 
 // -----------------------------------------------------------------------------
@@ -651,6 +815,11 @@ static void register_routes(void) {
     s_srv.on("/settings/master", HTTP_POST, handle_settings_master);
     s_srv.on("/settings/pin",        HTTP_POST, handle_settings_pin);
     s_srv.on("/settings/pin/remove", HTTP_POST, handle_settings_pin_remove);
+
+    s_srv.on("/export.csv",  HTTP_GET,  handle_export_csv);
+    s_srv.on("/export.json", HTTP_GET,  handle_export_json);
+    s_srv.on("/import",      HTTP_GET,  handle_import_page);
+    s_srv.on("/import",      HTTP_POST, handle_import_post);
     s_srv.on("/lock",            HTTP_POST, handle_lock);
 
     s_srv.on("/wifi",        HTTP_GET,  handle_wifi);
