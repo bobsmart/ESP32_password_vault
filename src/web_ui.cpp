@@ -31,6 +31,13 @@ static void session_stop(void) {
     s_token_ms = 0;
 }
 
+// The token travels in a cookie AND may be carried in the URL (?t=) / form body.
+// Browsers that refuse cookies on a bare IP (or an old cached header) then still
+// work, and every generated link keeps the session alive.
+static String qs(void) {
+    return s_token[0] ? ("?t=" + String(s_token)) : String("");
+}
+
 static bool session_ok(void) {
     if (!s_token[0]) return false;
     if (!vault_is_unlocked()) return false;
@@ -39,16 +46,24 @@ static bool session_ok(void) {
         return false;
     }
 
+    String got;
+
     String cookie = s_srv.header("Cookie");
     int at = cookie.indexOf("vs=");
-    if (at < 0) return false;
+    if (at >= 0) {
+        got = cookie.substring(at + 3);
+        int semi = got.indexOf(';');
+        if (semi >= 0) got = got.substring(0, semi);
+        got.trim();
+    }
 
-    String got = cookie.substring(at + 3);
-    int semi = got.indexOf(';');
-    if (semi >= 0) got = got.substring(0, semi);
-    got.trim();
+    if (got != s_token && s_srv.hasArg("t")) got = s_srv.arg("t");
 
-    if (got != s_token) return false;
+    if (got != s_token) {
+        Serial.printf("[WEB]   auth failed (cookie '%s', t '%s')\n",
+                      cookie.length() ? cookie.c_str() : "", s_srv.arg("t").c_str());
+        return false;
+    }
 
     s_token_ms = millis();      // sliding expiry
     vault_touch();              // browser activity counts as activity for auto-lock
@@ -115,10 +130,16 @@ static String head(const String& title) {
 }
 
 static String nav(bool session) {
-    String n = F("<div class='nav'><a href='/'>Vault</a><a href='/wifi'>WiFi</a>");
-    if (session) n += F("<a href='/lock'>Lock</a>");
-    n += F("</div>");
+    String n = "<div class='nav'><a href='/" + qs() + "'>Vault</a>"
+               "<a href='/wifi" + qs() + "'>WiFi</a>";
+    if (session) n += "<a href='/lock" + qs() + "'>Lock</a>";
+    n += "</div>";
     return n;
+}
+
+// hidden field so POSTs stay authenticated without a cookie
+static String token_field(void) {
+    return "<input type='hidden' name='t' value='" + String(s_token) + "'>";
 }
 
 static void redirect(const char* to) {
@@ -188,14 +209,15 @@ static void page_list(void) {
              "<div class='user'>" + esc(e->user[0] ? e->user : "-") + "</div>";
         if (e->note[0]) p += "<div class='user'>" + esc(e->note) + "</div>";
         p += "</div></div><div class='actions'>"
-             "<a class='btn small grey' href='/edit?id=" + String(i) + "'>Edit</a>"
+             "<a class='btn small grey' href='/edit" + qs() + "&id=" + String(i) + "'>Edit</a>"
              "<form method='POST' action='/delete' style='margin:0'>"
+             + token_field() +
              "<input type='hidden' name='id' value='" + String(i) + "'>"
              "<button class='btn small red' type='submit'>Delete</button></form>"
              "</div></div>";
     }
 
-    p += F("<p><a class='btn' href='/new'>+ New entry</a></p></body></html>");
+    p += "<p><a class='btn' href='/new" + qs() + "'>+ New entry</a></p></body></html>";
     s_srv.send(200, "text/html", p);
 }
 
@@ -207,6 +229,7 @@ static void page_form(int idx) {
     p += nav(true);
     p += editing ? F("<h1>Edit entry</h1>") : F("<h1>New entry</h1>");
     p += "<form method='POST' action='/save'>";
+    p += token_field();
 
     if (editing) {
         p += "<input type='hidden' name='id' value='" + String(idx) + "'>";
@@ -233,16 +256,17 @@ static void page_form(int idx) {
     p += editing ? esc(e->note) : "";
     p += F("</textarea>");
 
-    p += F("<p><button type='submit'>Save</button>"
-           "&nbsp;<a class='btn grey' href='/'>Cancel</a></p></form>");
+    p += "<p><button type='submit'>Save</button>"
+         "&nbsp;<a class='btn grey' href='/" + qs() + "'>Cancel</a></p></form>";
     p += F("</body></html>");
     s_srv.send(200, "text/html", p);
 }
 
 static void handle_root(void) {
     bool ok = session_ok();
-    Serial.printf("[WEB] GET / session=%s unlocked=%s\n",
-                  ok ? "ok" : "none", vault_is_unlocked() ? "yes" : "no");
+    Serial.printf("[WEB] GET / session=%s unlocked=%s cookie='%s'\n",
+                  ok ? "ok" : "none", vault_is_unlocked() ? "yes" : "no",
+                  s_srv.header("Cookie").c_str());
     if (!ok) { page_unlock(NULL); return; }
     page_list();
 }
@@ -255,7 +279,8 @@ static void handle_unlock(void) {
         session_start();
         String cookie = "vs=" + String(s_token) + "; Path=/; HttpOnly; SameSite=Lax";
         s_srv.sendHeader("Set-Cookie", cookie);
-        redirect("/");
+        String target = "/" + qs();
+        redirect(target.c_str());
     } else {
         page_unlock("Wrong master password");
     }
@@ -280,7 +305,8 @@ static void handle_create(void) {
 
     session_start();
     s_srv.sendHeader("Set-Cookie", "vs=" + String(s_token) + "; Path=/; HttpOnly; SameSite=Lax");
-    redirect("/");
+    String target = "/" + qs();
+    redirect(target.c_str());
 }
 
 static void handle_lock(void) {
@@ -288,6 +314,8 @@ static void handle_lock(void) {
     session_stop();
     redirect("/");
 }
+
+// (redirect targets elsewhere keep the current session token)
 
 static void handle_new(void) {
     if (!session_ok()) { redirect("/"); return; }
