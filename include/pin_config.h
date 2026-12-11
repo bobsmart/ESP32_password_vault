@@ -40,8 +40,8 @@
 #define TOUCH_RAW_MIN    200
 #define TOUCH_RAW_MAX   3900
 #define TOUCH_SWAP_XY    0    // screen X derives from the raw Y axis (rotation 3)
-#define TOUCH_INVERT_X   1    // this panel's X runs the other way
-#define TOUCH_INVERT_Y   0
+#define TOUCH_INVERT_X   0    // set to 1 if left/right are swapped on your panel
+#define TOUCH_INVERT_Y   0    // set to 1 if up/down are swapped
 
 // --- Audio amplifier enable ---
 // Most ESP32-2432S028R boards have the SC8002B/LTK8002D amp permanently on and
