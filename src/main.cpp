@@ -103,7 +103,6 @@ static lv_obj_t* s_ta_pin1            = nullptr;
 static lv_obj_t* s_ta_pin2            = nullptr;
 static lv_obj_t* s_lbl_pin_msg        = nullptr;
 static bool      s_unlock_pin_mode    = false;    // is the unlock field asking for a PIN?
-static lv_obj_t* s_lbl_bt_status      = nullptr;  // status screen: BLE keyboard state
 static lv_obj_t* s_btn_wifi_setup     = nullptr;  // hidden while the radio is in BLE mode
 static lv_obj_t* s_lbl_radio_btn      = nullptr;  // top bar toggle (WiFi <-> Bluetooth)
 static lv_obj_t* s_kb_unlock          = nullptr;
@@ -406,50 +405,32 @@ static void refresh_radio_ui(void) {
     }
 }
 
-static void refresh_bt_status(void) {
-    if (!s_lbl_bt_status) return;
-
-    if (radio_is_wifi()) {
-        lv_label_set_text(s_lbl_bt_status,
-            LV_SYMBOL_WIFI "  WiFi mode - Bluetooth off (tap " LV_SYMBOL_BLUETOOTH " to switch)");
-        lv_obj_set_style_text_color(s_lbl_bt_status, lv_color_hex(0x666677), LV_PART_MAIN);
-        return;
-    }
-
-    if (ble_kbd_is_connected()) {
-        lv_label_set_text(s_lbl_bt_status, LV_SYMBOL_BLUETOOTH "  Bluetooth: host connected");
-        lv_obj_set_style_text_color(s_lbl_bt_status, lv_color_hex(0x66DD88), LV_PART_MAIN);
-    } else {
-        lv_label_set_text(s_lbl_bt_status, LV_SYMBOL_BLUETOOTH "  Bluetooth: advertising");
-        lv_obj_set_style_text_color(s_lbl_bt_status, lv_color_hex(0x8888AA), LV_PART_MAIN);
-    }
-}
-
-static void refresh_status_texts(void) {
+// The status screen has exactly one text block: body (network or Bluetooth state)
+// plus one transient message line at the bottom. A third label between the buttons
+// and the message line overlapped the buttons, so the radio state lives in the body.
+// Body only: safe to redraw on a timer (the periodic refresh below uses it), because
+// it never touches the transient message line.
+static void refresh_status_body(void) {
     if (!s_lbl_net_body) return;
-    refresh_radio_ui();
-    refresh_bt_status();
 
-    if (s_lbl_vault_btn) {
-        lv_label_set_text(s_lbl_vault_btn,
-                          vault_storage_ok() ? LV_SYMBOL_KEYBOARD "  Vault"
-                                             : LV_SYMBOL_WARNING "  No SD card");
-    }
+    // the timer calls this twice a second: only touch the label when the text
+    // actually changed, so an idle screen is not invalidated over and over
+    static char shown[260] = {0};
 
     if (!radio_is_wifi()) {
-        char buf[240];
+        char buf[260];
         snprintf(buf, sizeof(buf),
-                 "Bluetooth keyboard mode\n\n"
+                 "Bluetooth keyboard\n"
+                 "Host: %s\n\n"
                  "Pair from the host:\n"
                  "    CYD-Vault-%04X\n\n"
-                 "Then tap the green arrow next to a\n"
-                 "credential to type it:\n"
-                 "    username, TAB, password",
+                 "Tap the green arrow on a credential\n"
+                 "to type it: username, TAB, password",
+                 ble_kbd_is_connected() ? "connected" : "not connected, advertising",
                  (unsigned)(ESP.getEfuseMac() & 0xFFFF));
-        lv_label_set_text(s_lbl_net_body, buf);
-        if (s_lbl_status) {
-            lv_label_set_text(s_lbl_status,
-                              "WiFi is off - tap " LV_SYMBOL_WIFI " to switch back");
+        if (strcmp(shown, buf) != 0) {
+            snprintf(shown, sizeof(shown), "%s", buf);
+            lv_label_set_text(s_lbl_net_body, buf);
         }
         return;
     }
@@ -459,8 +440,10 @@ static void refresh_status_texts(void) {
         snprintf(buf, sizeof(buf),
                  "Network:  %s\nIP:       %s\nGateway:  %s\nChannel:  %d    RSSI: %d dBm",
                  wifi_ssid(), wifi_ip(), wifi_gateway(), wifi_channel(), wifi_rssi());
-        lv_label_set_text(s_lbl_net_body, buf);
-        if (s_lbl_status) lv_label_set_text(s_lbl_status, "vault is locked");
+        if (strcmp(shown, buf) != 0) {
+            snprintf(shown, sizeof(shown), "%s", buf);
+            lv_label_set_text(s_lbl_net_body, buf);
+        }
     } else {
         char buf[260];
         snprintf(buf, sizeof(buf),
@@ -470,8 +453,36 @@ static void refresh_status_texts(void) {
                  "    Pass:  %s\n\n"
                  "Then open  %s",
                  wifi_ap_ssid(), wifi_ap_pass(), wifi_ap_url());
-        lv_label_set_text(s_lbl_net_body, buf);
-        if (s_lbl_status) lv_label_set_text(s_lbl_status, wifi_state_text());
+        if (strcmp(shown, buf) != 0) {
+            snprintf(shown, sizeof(shown), "%s", buf);
+            lv_label_set_text(s_lbl_net_body, buf);
+        }
+    }
+}
+
+// Full redraw, including the buttons and the message line: called when the screen is
+// entered, not on a timer.
+static void refresh_status_texts(void) {
+    if (!s_lbl_net_body) return;
+
+    refresh_radio_ui();
+    refresh_status_body();
+
+    if (s_lbl_vault_btn) {
+        lv_label_set_text(s_lbl_vault_btn,
+                          vault_storage_ok() ? LV_SYMBOL_KEYBOARD "  Vault"
+                                             : LV_SYMBOL_WARNING "  No SD card");
+    }
+
+    if (s_lbl_status) {
+        if (!radio_is_wifi()) {
+            lv_label_set_text(s_lbl_status,
+                              "WiFi is off - tap " LV_SYMBOL_WIFI " to switch back");
+        } else if (wifi_state() == WIFI_STATE_STA) {
+            lv_label_set_text(s_lbl_status, "vault is locked");
+        } else {
+            lv_label_set_text(s_lbl_status, wifi_state_text());
+        }
     }
 }
 
@@ -930,12 +941,6 @@ static void build_status(void) {
     lv_obj_t* rb = mk_button(s_scr_status, LV_SYMBOL_WIFI, SCR_W - 40, 2, 34, TOP_H - 4,
                              radio_toggle_cb, 0x8888AA);
     s_lbl_radio_btn = lv_obj_get_child(rb, 0);
-
-    s_lbl_bt_status = lv_label_create(s_scr_status);
-    lv_label_set_text(s_lbl_bt_status, "");
-    lv_obj_set_style_text_color(s_lbl_bt_status, lv_color_hex(0x66DD88), LV_PART_MAIN);
-    lv_obj_set_style_text_font(s_lbl_bt_status, &lv_font_montserrat_12, LV_PART_MAIN);
-    lv_obj_align(s_lbl_bt_status, LV_ALIGN_BOTTOM_LEFT, 8, -40);
 
     s_lbl_status = lv_label_create(s_scr_status);
     lv_label_set_text(s_lbl_status, "");
@@ -1525,6 +1530,7 @@ static void mem_log(const char* tag) {
 }
 
 static void mem_log(const char* tag);
+static void refresh_status_body(void);
 
 static void lvgl_init(void) {
     tft.init();
@@ -1702,11 +1708,12 @@ void loop(void) {
     wifi_loop();
     web_ui_loop();
 
-    // refresh the Bluetooth state line twice a second, only while it is on screen
-    static uint32_t bt_tick = 0;
-    if (lv_scr_act() == s_scr_status && millis() - bt_tick > 500) {
-        bt_tick = millis();
-        refresh_bt_status();
+    // re-render the status body twice a second while it is on screen, so the
+    // Bluetooth connection state is current without a second label overlapping
+    static uint32_t status_tick = 0;
+    if (lv_scr_act() == s_scr_status && millis() - status_tick > 500) {
+        status_tick = millis();
+        refresh_status_body();      // body only: never overwrite the message line
     }
 
     // scan for networks (blocking, so it runs here with the result applied after)
