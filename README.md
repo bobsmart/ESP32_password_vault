@@ -67,11 +67,34 @@ login box without retyping it.
 - typing runs on its own task (`btkbd`), so the radio never stalls the touch UI
 - the password is sent as keystrokes, so the receiving device sees it — only pair hosts you trust
 
-Implemented directly on **NimBLE-Arduino** (`src/ble_kbd.cpp`) rather than the older
-`ESP32-BLE-Keyboard` library, which does not build against arduino-esp32 3.x; NimBLE also needs
-roughly a third of the RAM, which matters beside WiFi and the vault. The HID service is
-`0x1812` with HID Information, Report Map, Control Point, Protocol Mode and an input report
-(`0x2A4D`, notify) plus its Report Reference descriptor.
+Implemented on **NimBLE-Arduino** (`src/ble_kbd.cpp`) rather than the older `ESP32-BLE-Keyboard`
+library, which does not build against arduino-esp32 3.x; NimBLE also needs roughly a third of the
+RAM, which matters beside WiFi and the vault.
+
+The service tree comes from the library's **`NimBLEHIDDevice`** (HID `0x1812` with HID Information,
+Report Map, Control Point, Protocol Mode, input report `0x2A4D` + CCCD + report reference, boot
+keyboard input `0x2A22`, plus the Device Information and Battery services). Two things that cost
+real debugging time:
+
+1. **`NimBLEDevice::createServer()` only allocates; `server->start()` registers the services.**
+   Without it the host connects to a device with no services, never subscribes to the input report,
+   and drops every keystroke while the firmware logs `typing … done`.
+2. **No bonding.** Bond keys need NVS space this board does not spare, and a failed bond leaves the
+   link unencrypted — hosts then silently discard HID reports. Pairing per connection
+   (`setSecurityAuth(false, false, true)`) avoids both.
+
+The log states what the host did, because the four failure modes look identical from the panel:
+
+```
+[BT] GATT services registered (HID 0x1812 + device info + battery)
+[BT] host connected: 5c:… mtu 64 encrypted yes bonded no
+[BT] host enabled notifications (subValue 0x0001)
+[BT] typing 4 + TAB + 8 characters
+[BT] done
+```
+
+If it says `host never subscribed to the report`, the host did not recognise the HID service; if it
+says `report not delivered (subscribed no…)`, check the subscription line above it.
 
 Two host tests guard the parts that are painful to debug on hardware:
 
