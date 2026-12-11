@@ -86,11 +86,17 @@ static lv_obj_t* s_scr_vsettings = nullptr;   // vault settings (change master, 
 static lv_obj_t* s_scr_master   = nullptr;    // change master password
 
 static lv_obj_t* s_lbl_status   = nullptr;   // one-line status at the bottom of the status screen
+static lv_obj_t* s_lbl_vault_btn = nullptr;  // "Vault" or "No SD" on the status screen
 static lv_obj_t* s_lbl_net_body = nullptr;   // AP / STA detail block
 static lv_obj_t* s_list         = nullptr;
 static lv_obj_t* s_ta_master    = nullptr;
 static lv_obj_t* s_ta_confirm   = nullptr;
 static lv_obj_t* s_btn_primary  = nullptr;   // "Unlock" or "Create vault"
+static lv_obj_t* s_lbl_unlock_title   = nullptr;
+static lv_obj_t* s_lbl_unlock_passcap = nullptr;
+static lv_obj_t* s_lbl_unlock_confcap = nullptr;
+static lv_obj_t* s_lbl_unlock_btn     = nullptr;
+static lv_obj_t* s_kb_unlock          = nullptr;
 
 // WiFi setup screen
 static lv_obj_t* s_lbl_ap_ssid   = nullptr;
@@ -341,6 +347,12 @@ static void open_modal(const char* title, char* buf, size_t cap, bool secret,
 static void refresh_status_texts(void) {
     if (!s_lbl_net_body) return;
 
+    if (s_lbl_vault_btn) {
+        lv_label_set_text(s_lbl_vault_btn,
+                          vault_storage_ok() ? LV_SYMBOL_KEYBOARD "  Vault"
+                                             : LV_SYMBOL_WARNING "  No SD card");
+    }
+
     if (wifi_state() == WIFI_STATE_STA) {
         char buf[220];
         snprintf(buf, sizeof(buf),
@@ -362,23 +374,56 @@ static void refresh_status_texts(void) {
     }
 }
 
-static void build_unlock(void);
-static void refresh_unlock_screen(void);
 static void add_refresh(void);
 static void add_open_fresh(void);
+static void build_unlock(void);
+static void refresh_unlock_screen(void);
+static void refresh_list(void);
 
-// Rebuild the unlock screen so its labels match the card: "Create vault" when the
-// card has no vault file, "Unlock vault" otherwise. Decided at build time before,
-// which left a device that booted without a card stuck on the wrong layout.
+// The unlock screen is reconfigured in place instead of being deleted and rebuilt:
+// tearing down a full screen (with its keyboard) on every tap left the prompt hidden
+// behind the old objects. "Create" and "Unlock" differ only by one field and labels.
 static void refresh_unlock_screen(void) {
-    if (s_scr_unlock) {
-        lv_obj_del_async(s_scr_unlock);
-        s_scr_unlock = nullptr;
+    bool creating = !vault_exists();
+
+    Serial.printf("[UI] unlock screen: %s (storage %d, exists %d, unlocked %d)\n",
+                  creating ? "create" : "unlock", (int)vault_storage_ok(),
+                  (int)vault_exists(), (int)vault_is_unlocked());
+
+    if (!s_scr_unlock) {
+        build_unlock();
+        return;
     }
-    s_ta_master  = nullptr;
-    s_ta_confirm = nullptr;
-    build_unlock();
-    if (s_scr_unlock) lv_obj_add_flag(s_scr_unlock, LV_OBJ_FLAG_HIDDEN);
+
+    if (s_lbl_unlock_title) {
+        lv_label_set_text(s_lbl_unlock_title, creating ? "Create vault" : "Unlock vault");
+    }
+    if (s_lbl_unlock_btn) {
+        lv_label_set_text(s_lbl_unlock_btn, creating ? LV_SYMBOL_OK " Create"
+                                                     : LV_SYMBOL_OK " Unlock");
+    }
+    if (s_lbl_unlock_passcap) {
+        lv_label_set_text(s_lbl_unlock_passcap,
+                          creating ? "choose a master password" : "master password");
+    }
+
+    if (s_lbl_unlock_confcap) {
+        if (creating) lv_obj_clear_flag(s_lbl_unlock_confcap, LV_OBJ_FLAG_HIDDEN);
+        else          lv_obj_add_flag(s_lbl_unlock_confcap, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (s_ta_confirm) {
+        if (creating) lv_obj_clear_flag(s_ta_confirm, LV_OBJ_FLAG_HIDDEN);
+        else          lv_obj_add_flag(s_ta_confirm, LV_OBJ_FLAG_HIDDEN);
+    }
+
+    if (s_kb_unlock) {
+        lv_obj_set_size(s_kb_unlock, SCR_W, creating ? 104 : 124);
+        lv_obj_align(s_kb_unlock, LV_ALIGN_BOTTOM_MID, 0, 0);
+    }
+
+    if (s_ta_master)  lv_textarea_set_text(s_ta_master, "");
+    if (s_ta_confirm) lv_textarea_set_text(s_ta_confirm, "");
+    if (s_kb_unlock && s_ta_master) lv_keyboard_set_textarea(s_kb_unlock, s_ta_master);
 }
 
 static void vault_button_cb(lv_event_t* e) {
@@ -398,12 +443,13 @@ static void vault_button_cb(lv_event_t* e) {
     }
 
     if (vault_is_unlocked()) {
+        refresh_list();
         show_screen(s_scr_list);
+        Serial.println("[UI] vault already unlocked, showing the entry list");
     } else {
-        if (s_ta_master) lv_textarea_set_text(s_ta_master, "");
-        if (s_ta_confirm) lv_textarea_set_text(s_ta_confirm, "");
         refresh_unlock_screen();
         show_screen(s_scr_unlock);
+        Serial.println("[UI] showing the unlock screen");
     }
 }
 
@@ -420,6 +466,8 @@ static void wifi_setup_cb(lv_event_t* e) {
 // Unlock / create
 // -----------------------------------------------------------------------------
 static void refresh_list(void);
+static void refresh_unlock_screen(void);
+static void build_unlock(void);
 
 static void primary_cb(lv_event_t* e) {
     (void)e;
@@ -682,8 +730,9 @@ static void build_status(void) {
     lv_obj_set_style_text_font(s_lbl_net_body, &lv_font_montserrat_12, LV_PART_MAIN);
     lv_obj_align(s_lbl_net_body, LV_ALIGN_TOP_LEFT, 8, TOP_H + 2);
 
-    mk_button(s_scr_status, LV_SYMBOL_KEYBOARD "  Vault", 8, SCR_H - 76, 148, 32,
-              vault_button_cb, 0x00E5FF);
+    lv_obj_t* vb = mk_button(s_scr_status, LV_SYMBOL_KEYBOARD "  Vault", 8, SCR_H - 76, 148, 32,
+                             vault_button_cb, 0x00E5FF);
+    s_lbl_vault_btn = lv_obj_get_child(vb, 0);
     mk_button(s_scr_status, LV_SYMBOL_WIFI "  WiFi setup", 164, SCR_H - 76, 148, 32,
               wifi_setup_cb, 0x00E5FF);
 
@@ -698,15 +747,14 @@ static void build_status(void) {
 
 static void build_unlock(void) {
     s_scr_unlock = mk_screen();
-    mk_topbar(s_scr_unlock, vault_exists() ? "Unlock vault" : "Create vault", unlock_back_cb);
+    lv_obj_t* bar = mk_topbar(s_scr_unlock, "Unlock vault", unlock_back_cb);
+    s_lbl_unlock_title = lv_obj_get_child(bar, 0);   // child 1 is the back button
 
-    bool creating = !vault_exists();
-
-    lv_obj_t* l = lv_label_create(s_scr_unlock);
-    lv_label_set_text(l, creating ? "choose a master password" : "master password");
-    lv_obj_set_style_text_color(l, lv_color_hex(0x8888AA), LV_PART_MAIN);
-    lv_obj_set_style_text_font(l, &lv_font_montserrat_12, LV_PART_MAIN);
-    lv_obj_align(l, LV_ALIGN_TOP_LEFT, 10, TOP_H + 6);
+    s_lbl_unlock_passcap = lv_label_create(s_scr_unlock);
+    lv_label_set_text(s_lbl_unlock_passcap, "master password");
+    lv_obj_set_style_text_color(s_lbl_unlock_passcap, lv_color_hex(0x8888AA), LV_PART_MAIN);
+    lv_obj_set_style_text_font(s_lbl_unlock_passcap, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_align(s_lbl_unlock_passcap, LV_ALIGN_TOP_LEFT, 10, TOP_H + 6);
 
     s_ta_master = lv_textarea_create(s_scr_unlock);
     lv_obj_set_size(s_ta_master, SCR_W - 20, 34);
@@ -716,30 +764,32 @@ static void build_unlock(void) {
     lv_textarea_set_max_length(s_ta_master, 64);
     lv_textarea_set_placeholder_text(s_ta_master, "master password");
 
-    if (creating) {
-        lv_obj_t* l2 = lv_label_create(s_scr_unlock);
-        lv_label_set_text(l2, "repeat it");
-        lv_obj_set_style_text_color(l2, lv_color_hex(0x8888AA), LV_PART_MAIN);
-        lv_obj_set_style_text_font(l2, &lv_font_montserrat_12, LV_PART_MAIN);
-        lv_obj_align(l2, LV_ALIGN_TOP_LEFT, 10, TOP_H + 62);
+    // always created; hidden by refresh_unlock_screen() when the vault exists
+    s_lbl_unlock_confcap = lv_label_create(s_scr_unlock);
+    lv_label_set_text(s_lbl_unlock_confcap, "repeat it");
+    lv_obj_set_style_text_color(s_lbl_unlock_confcap, lv_color_hex(0x8888AA), LV_PART_MAIN);
+    lv_obj_set_style_text_font(s_lbl_unlock_confcap, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_align(s_lbl_unlock_confcap, LV_ALIGN_TOP_LEFT, 10, TOP_H + 62);
 
-        s_ta_confirm = lv_textarea_create(s_scr_unlock);
-        lv_obj_set_size(s_ta_confirm, SCR_W - 20, 34);
-        lv_obj_align(s_ta_confirm, LV_ALIGN_TOP_MID, 0, TOP_H + 78);
-        lv_textarea_set_one_line(s_ta_confirm, true);
-        lv_textarea_set_password_mode(s_ta_confirm, true);
-        lv_textarea_set_max_length(s_ta_confirm, 64);
-        lv_textarea_set_placeholder_text(s_ta_confirm, "repeat the password");
-    }
+    s_ta_confirm = lv_textarea_create(s_scr_unlock);
+    lv_obj_set_size(s_ta_confirm, SCR_W - 20, 34);
+    lv_obj_align(s_ta_confirm, LV_ALIGN_TOP_MID, 0, TOP_H + 78);
+    lv_textarea_set_one_line(s_ta_confirm, true);
+    lv_textarea_set_password_mode(s_ta_confirm, true);
+    lv_textarea_set_max_length(s_ta_confirm, 64);
+    lv_textarea_set_placeholder_text(s_ta_confirm, "repeat the password");
 
-    lv_obj_t* kb = lv_keyboard_create(s_scr_unlock);
-    lv_obj_set_size(kb, SCR_W, creating ? 108 : 128);
-    lv_obj_align(kb, LV_ALIGN_BOTTOM_MID, 0, 0);
-    lv_keyboard_set_textarea(kb, s_ta_master);
+    s_kb_unlock = lv_keyboard_create(s_scr_unlock);
+    lv_obj_set_size(s_kb_unlock, SCR_W, 124);
+    lv_obj_align(s_kb_unlock, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_keyboard_set_textarea(s_kb_unlock, s_ta_master);
 
-    // in the top bar: the keyboard occupies the lower half of the screen
-    mk_button(s_scr_unlock, creating ? LV_SYMBOL_OK " Create" : LV_SYMBOL_OK " Unlock",
-              SCR_W - 104, 2, 100, TOP_H - 4, primary_cb, 0x00E5FF);
+    // in the top bar: the keyboard owns the lower half of the screen
+    lv_obj_t* btn = mk_button(s_scr_unlock, LV_SYMBOL_OK " Unlock",
+                              SCR_W - 104, 2, 100, TOP_H - 4, primary_cb, 0x00E5FF);
+    s_lbl_unlock_btn = lv_obj_get_child(btn, 0);
+
+    refresh_unlock_screen();
 }
 
 static void build_list(void) {
