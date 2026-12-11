@@ -82,6 +82,8 @@ static lv_obj_t* s_scr_list     = nullptr;
 static lv_obj_t* s_scr_detail   = nullptr;
 static lv_obj_t* s_scr_add      = nullptr;
 static lv_obj_t* s_scr_wifi     = nullptr;
+static lv_obj_t* s_scr_vsettings = nullptr;   // vault settings (change master, lock)
+static lv_obj_t* s_scr_master   = nullptr;    // change master password
 
 static lv_obj_t* s_lbl_status   = nullptr;   // one-line status at the bottom of the status screen
 static lv_obj_t* s_lbl_net_body = nullptr;   // AP / STA detail block
@@ -129,6 +131,12 @@ static lv_obj_t* s_lbl_add_name = nullptr;
 static lv_obj_t* s_lbl_add_user = nullptr;
 static lv_obj_t* s_lbl_add_pass = nullptr;
 static lv_obj_t* s_lbl_add_note = nullptr;
+static lv_obj_t* s_lbl_add_title = nullptr;
+static int       s_add_edit_idx  = -1;        // -1 = new entry, >= 0 = editing
+
+static lv_obj_t* s_ta_newpass   = nullptr;
+static lv_obj_t* s_ta_newpass2  = nullptr;
+static lv_obj_t* s_lbl_vset     = nullptr;
 
 static lv_obj_t* s_modal        = nullptr;
 static char*     s_modal_target = nullptr;
@@ -246,8 +254,9 @@ static lv_obj_t* mk_row(lv_obj_t* parent, int y, const char* caption, uint32_t c
 }
 
 static void show_screen(lv_obj_t* target) {
-    lv_obj_t* all[6] = { s_scr_status, s_scr_unlock, s_scr_list, s_scr_detail, s_scr_add, s_scr_wifi };
-    for (int i = 0; i < 6; i++) {
+    lv_obj_t* all[8] = { s_scr_status, s_scr_unlock, s_scr_list, s_scr_detail, s_scr_add,
+                         s_scr_wifi, s_scr_vsettings, s_scr_master };
+    for (int i = 0; i < 8; i++) {
         if (!all[i]) continue;
         if (all[i] == target) lv_obj_clear_flag(all[i], LV_OBJ_FLAG_HIDDEN);
         else                  lv_obj_add_flag(all[i], LV_OBJ_FLAG_HIDDEN);
@@ -355,6 +364,8 @@ static void refresh_status_texts(void) {
 
 static void build_unlock(void);
 static void refresh_unlock_screen(void);
+static void add_refresh(void);
+static void add_open_fresh(void);
 
 // Rebuild the unlock screen so its labels match the card: "Create vault" when the
 // card has no vault file, "Unlock vault" otherwise. Decided at build time before,
@@ -507,20 +518,21 @@ static void refresh_list(void) {
     }
 }
 
-static void add_open_cb(lv_event_t* e) {
-    (void)e;
-    s_last_touch = millis();
-
+static void add_open_fresh(void) {
+    s_add_edit_idx = -1;
     s_add_name[0] = '\0';
     s_add_user[0] = '\0';
     s_add_pass[0] = '\0';
     s_add_note[0] = '\0';
-    if (s_lbl_add_name) lv_label_set_text(s_lbl_add_name, "<name>");
-    if (s_lbl_add_user) lv_label_set_text(s_lbl_add_user, "<username>");
-    if (s_lbl_add_pass) lv_label_set_text(s_lbl_add_pass, "••••••");
-    if (s_lbl_add_note) lv_label_set_text(s_lbl_add_note, "<note>");
-
+    if (s_lbl_add_title) lv_label_set_text(s_lbl_add_title, "New entry");
+    add_refresh();
     show_screen(s_scr_add);
+}
+
+static void add_open_cb(lv_event_t* e) {
+    (void)e;
+    s_last_touch = millis();
+    add_open_fresh();
 }
 
 static void lock_cb(lv_event_t* e) {
@@ -550,6 +562,28 @@ static void detail_open(int idx) {
     s_detail_show = false;
     detail_render();
     show_screen(s_scr_detail);
+}
+
+static void detail_edit_cb(lv_event_t* e) {
+    (void)e;
+    s_last_touch = millis();
+
+    const vault_entry_t* en = vault_get(s_detail_i);
+    if (!en) return;
+
+    s_add_edit_idx = s_detail_i;
+    strncpy(s_add_name, en->name, sizeof(s_add_name) - 1);
+    strncpy(s_add_user, en->user, sizeof(s_add_user) - 1);
+    strncpy(s_add_pass, en->pass, sizeof(s_add_pass) - 1);
+    strncpy(s_add_note, en->note, sizeof(s_add_note) - 1);
+    s_add_name[sizeof(s_add_name) - 1] = '\0';
+    s_add_user[sizeof(s_add_user) - 1] = '\0';
+    s_add_pass[sizeof(s_add_pass) - 1] = '\0';
+    s_add_note[sizeof(s_add_note) - 1] = '\0';
+
+    if (s_lbl_add_title) lv_label_set_text(s_lbl_add_title, "Edit entry");
+    add_refresh();
+    show_screen(s_scr_add);
 }
 
 static void detail_reveal_cb(lv_event_t* e) {
@@ -601,11 +635,30 @@ static void add_save_cb(lv_event_t* e) {
         if (s_lbl_status) lv_label_set_text(s_lbl_status, "a name is required");
         return;
     }
-    if (vault_add(s_add_name, s_add_user, s_add_pass, s_add_note) < 0) {
-        if (s_lbl_status) lv_label_set_text(s_lbl_status, "could not save (SD card full?)");
+
+    bool ok;
+    if (s_add_edit_idx >= 0) {
+        vault_entry_t en;
+        memset(&en, 0, sizeof(en));
+        strncpy(en.name, s_add_name, sizeof(en.name) - 1);
+        strncpy(en.user, s_add_user, sizeof(en.user) - 1);
+        strncpy(en.pass, s_add_pass, sizeof(en.pass) - 1);
+        strncpy(en.note, s_add_note, sizeof(en.note) - 1);
+        ok = vault_update(s_add_edit_idx, &en);
+    } else {
+        ok = (vault_add(s_add_name, s_add_user, s_add_pass, s_add_note) >= 0);
+    }
+
+    if (!ok) {
+        if (s_lbl_status) {
+            lv_label_set_text_fmt(s_lbl_status, "save failed: %s", vault_last_error());
+        }
         return;
     }
-    if (s_lbl_status) lv_label_set_text(s_lbl_status, "entry saved");
+
+    if (s_lbl_status) lv_label_set_text(s_lbl_status,
+                                        s_add_edit_idx >= 0 ? "entry updated" : "entry saved");
+    s_add_edit_idx = -1;
     refresh_list();
     show_screen(s_scr_list);
 }
@@ -693,8 +746,18 @@ static void build_list(void) {
     s_scr_list = mk_screen();
     mk_topbar(s_scr_list, "Entries", NULL);
 
-    mk_button(s_scr_list, LV_SYMBOL_PLUS, SCR_W - 74, 2, 34, TOP_H - 4, add_open_cb, 0x00E5FF);
-    mk_button(s_scr_list, LV_SYMBOL_CLOSE, SCR_W - 36, 2, 34, TOP_H - 4, lock_cb, 0xFF6666);
+    mk_button(s_scr_list, LV_SYMBOL_PLUS, SCR_W - 110, 2, 33, TOP_H - 4, add_open_cb, 0x00E5FF);
+    lv_obj_t* gear = mk_button(s_scr_list, LV_SYMBOL_SETTINGS, SCR_W - 74, 2, 33, TOP_H - 4,
+                               NULL, 0x8888AA);
+    lv_obj_add_event_cb(gear, [](lv_event_t* e) {
+        (void)e;
+        s_last_touch = millis();
+        if (s_lbl_vset) {
+            lv_label_set_text_fmt(s_lbl_vset, "%d stored", vault_count());
+        }
+        show_screen(s_scr_vsettings);
+    }, LV_EVENT_CLICKED, NULL);
+    mk_button(s_scr_list, LV_SYMBOL_CLOSE, SCR_W - 38, 2, 33, TOP_H - 4, lock_cb, 0xFF6666);
 
     s_list = lv_list_create(s_scr_list);
     lv_obj_set_size(s_list, SCR_W, SCR_H - TOP_H);
@@ -754,15 +817,22 @@ static void build_detail(void) {
     lv_obj_set_style_text_font(s_lbl_d_note, &lv_font_montserrat_12, LV_PART_MAIN);
     lv_obj_align(s_lbl_d_note, LV_ALIGN_TOP_LEFT, x, y);
 
-    mk_button(s_scr_detail, LV_SYMBOL_EYE_OPEN "  Reveal", 8, SCR_H - 38, 96, 30,
+    mk_button(s_scr_detail, LV_SYMBOL_EYE_OPEN " Reveal", 8, SCR_H - 36, 94, 30,
               detail_reveal_cb, 0x00E5FF);
-    mk_button(s_scr_detail, LV_SYMBOL_TRASH "  Delete", SCR_W - 104, SCR_H - 38, 96, 30,
+    mk_button(s_scr_detail, LV_SYMBOL_EDIT " Edit", 112, SCR_H - 36, 92, 30,
+              detail_edit_cb, 0xFFAA00);
+    mk_button(s_scr_detail, LV_SYMBOL_TRASH " Delete", SCR_W - 110, SCR_H - 36, 102, 30,
               detail_delete_cb, 0xFF6666);
 }
 
 static void build_add(void) {
     s_scr_add = mk_screen();
-    mk_topbar(s_scr_add, "New entry", add_back_cb);
+    lv_obj_t* bar = mk_topbar(s_scr_add, "New entry", add_back_cb);
+    // keep a handle on the title (child 0; child 1 is the back button) so the same
+    // screen can serve both "New entry" and "Edit entry"
+    s_lbl_add_title = lv_obj_get_child(bar, 0);
+    if (s_lbl_add_title) Serial.printf("[UI] add-screen title handle %s\n",
+                                       s_lbl_add_title ? "ok" : "missing");
 
     struct { const char* label; lv_event_cb_t cb; lv_obj_t** out; } rows[] = {
         { "Name",     add_name_cb, &s_lbl_add_name },
@@ -781,6 +851,138 @@ static void build_add(void) {
               add_save_cb, 0x00E5FF);
 }
 
+
+
+// -----------------------------------------------------------------------------
+// Vault settings: change the master password (re-encrypts) and lock
+// -----------------------------------------------------------------------------
+static void vsettings_msg(const char* msg) {
+    if (s_lbl_vset) lv_label_set_text(s_lbl_vset, msg);
+}
+
+static void open_master_change_cb(lv_event_t* e) {
+    (void)e;
+    s_last_touch = millis();
+
+    if (s_ta_newpass)  lv_textarea_set_text(s_ta_newpass, "");
+    if (s_ta_newpass2) lv_textarea_set_text(s_ta_newpass2, "");
+    vsettings_msg("the vault is re-encrypted with the new key");
+    show_screen(s_scr_master);
+}
+
+static void master_save_cb(lv_event_t* e) {
+    (void)e;
+    s_last_touch = millis();
+
+    const char* p1 = s_ta_newpass  ? lv_textarea_get_text(s_ta_newpass)  : "";
+    const char* p2 = s_ta_newpass2 ? lv_textarea_get_text(s_ta_newpass2) : "";
+
+    if (!p1 || strlen(p1) < VAULT_MASTER_MIN) {
+        vsettings_msg("new password: at least 6 characters");
+        return;
+    }
+    if (strcmp(p1, p2) != 0) {
+        vsettings_msg("the two entries do not match");
+        return;
+    }
+    if (!vault_change_master(p1)) {
+        vsettings_msg("change failed: see the serial log");
+        return;
+    }
+
+    if (s_ta_newpass)  lv_textarea_set_text(s_ta_newpass, "");
+    if (s_ta_newpass2) lv_textarea_set_text(s_ta_newpass2, "");
+    vsettings_msg("master password changed, vault re-encrypted");
+    show_screen(s_scr_vsettings);
+}
+
+static void master_back_cb(lv_event_t* e) {
+    (void)e;
+    if (s_ta_newpass)  lv_textarea_set_text(s_ta_newpass, "");
+    if (s_ta_newpass2) lv_textarea_set_text(s_ta_newpass2, "");
+    show_screen(s_scr_vsettings);
+}
+
+static void build_master(void) {
+    s_scr_master = mk_screen();
+    mk_topbar(s_scr_master, "New master password", master_back_cb);
+
+    lv_obj_t* l1 = lv_label_create(s_scr_master);
+    lv_label_set_text(l1, "new password (min 6)");
+    lv_obj_set_style_text_color(l1, lv_color_hex(0x8888AA), LV_PART_MAIN);
+    lv_obj_set_style_text_font(l1, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_align(l1, LV_ALIGN_TOP_LEFT, 10, TOP_H + 4);
+
+    s_ta_newpass = lv_textarea_create(s_scr_master);
+    lv_obj_set_size(s_ta_newpass, SCR_W - 20, 32);
+    lv_obj_align(s_ta_newpass, LV_ALIGN_TOP_MID, 0, TOP_H + 18);
+    lv_textarea_set_one_line(s_ta_newpass, true);
+    lv_textarea_set_password_mode(s_ta_newpass, true);
+    lv_textarea_set_max_length(s_ta_newpass, 64);
+
+    lv_obj_t* l2 = lv_label_create(s_scr_master);
+    lv_label_set_text(l2, "repeat it");
+    lv_obj_set_style_text_color(l2, lv_color_hex(0x8888AA), LV_PART_MAIN);
+    lv_obj_set_style_text_font(l2, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_align(l2, LV_ALIGN_TOP_LEFT, 10, TOP_H + 54);
+
+    s_ta_newpass2 = lv_textarea_create(s_scr_master);
+    lv_obj_set_size(s_ta_newpass2, SCR_W - 20, 32);
+    lv_obj_align(s_ta_newpass2, LV_ALIGN_TOP_MID, 0, TOP_H + 68);
+    lv_textarea_set_one_line(s_ta_newpass2, true);
+    lv_textarea_set_password_mode(s_ta_newpass2, true);
+    lv_textarea_set_max_length(s_ta_newpass2, 64);
+
+    lv_obj_t* kb = lv_keyboard_create(s_scr_master);
+    lv_obj_set_size(kb, SCR_W, 120);
+    lv_obj_align(kb, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_keyboard_set_textarea(kb, s_ta_newpass);
+
+    mk_button(s_scr_master, LV_SYMBOL_SAVE " Change", SCR_W - 108, 2, 104, TOP_H - 4,
+              master_save_cb, 0x00E5FF);
+}
+
+static void vsettings_lock_cb(lv_event_t* e) {
+    (void)e;
+    vault_lock();
+    refresh_list();
+    refresh_status_texts();
+    if (s_lbl_status) lv_label_set_text(s_lbl_status, "vault locked");
+    show_screen(s_scr_status);
+}
+
+static void vsettings_back_cb(lv_event_t* e) {
+    (void)e;
+    show_screen(s_scr_list);
+}
+
+static void build_vsettings(void) {
+    s_scr_vsettings = mk_screen();
+    mk_topbar(s_scr_vsettings, "Vault settings", vsettings_back_cb);
+
+    mk_row(s_scr_vsettings, TOP_H + 6, "Entries", 0xE8E8F0, &s_lbl_vset, NULL);
+
+    lv_obj_t* b1 = mk_button(s_scr_vsettings, "", 8, TOP_H + 46, SCR_W - 16, 32,
+                             open_master_change_cb, 0x00E5FF);
+    lv_obj_t* t1 = lv_label_create(b1);
+    lv_label_set_text(t1, LV_SYMBOL_KEYBOARD "  Change master password");
+    lv_obj_set_style_text_font(t1, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_set_style_text_color(t1, lv_color_hex(0x00E5FF), LV_PART_MAIN);
+    lv_obj_center(t1);
+
+    mk_button(s_scr_vsettings, LV_SYMBOL_CLOSE "  Lock vault", 8, TOP_H + 86, 150, 32,
+              vsettings_lock_cb, 0xFF6666);
+
+    lv_obj_t* hint = lv_label_create(s_scr_vsettings);
+    lv_obj_set_width(hint, SCR_W - 16);
+    lv_label_set_long_mode(hint, LV_LABEL_LONG_WRAP);
+    lv_label_set_text(hint,
+        "Changing the master password re-encrypts the whole vault with a new key "
+        "(fresh salt and IV). There is no recovery if it is forgotten.");
+    lv_obj_set_style_text_color(hint, lv_color_hex(0x666677), LV_PART_MAIN);
+    lv_obj_set_style_text_font(hint, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_align(hint, LV_ALIGN_BOTTOM_LEFT, 8, -6);
+}
 
 // -----------------------------------------------------------------------------
 // WiFi setup screen
@@ -1054,6 +1256,8 @@ void setup(void) {
     build_detail();
     build_add();
     build_wifi();
+    build_vsettings();
+    build_master();
 
     web_ui_begin();          // management UI on port 80, both AP and station mode
 

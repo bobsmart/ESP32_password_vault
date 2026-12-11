@@ -688,13 +688,46 @@ bool vault_unlock(const char* master) {
 }
 
 bool vault_change_master(const char* new_master) {
-    if (!s_unlocked) return false;
-    if (!new_master || strlen(new_master) < VAULT_MASTER_MIN) return false;
+    if (!s_unlocked) { set_err("vault is locked"); return false; }
+    if (!new_master || strlen(new_master) < VAULT_MASTER_MIN) {
+        set_err("new master password too short");
+        return false;
+    }
 
-    esp_fill_random(s_salt, SALT_LEN);      // new salt -> new keys
-    if (!derive_keys(new_master, s_salt, s_iters)) return false;
+    // Keep the old salt and keys: if the re-encrypt fails, the file on the card is
+    // still the old one and must stay readable with the old key.
+    uint8_t old_salt[SALT_LEN];
+    uint8_t old_enc[KEY_LEN];
+    uint8_t old_mac[KEY_LEN];
+    memcpy(old_salt, s_salt, SALT_LEN);
+    memcpy(old_enc, s_enc_key, KEY_LEN);
+    memcpy(old_mac, s_mac_key, KEY_LEN);
 
-    return vault_save();
+    esp_fill_random(s_salt, SALT_LEN);      // new salt -> new key material
+    if (!derive_keys(new_master, s_salt, s_iters)) {
+        memcpy(s_salt, old_salt, SALT_LEN);
+        memcpy(s_enc_key, old_enc, KEY_LEN);
+        memcpy(s_mac_key, old_mac, KEY_LEN);
+        set_err("key derivation failed");
+        return false;
+    }
+
+    Serial.println("[VAULT] re-encrypting the vault with the new master password");
+    if (!vault_save()) {
+        // roll back so the vault keeps working with the previous password
+        memcpy(s_salt, old_salt, SALT_LEN);
+        memcpy(s_enc_key, old_enc, KEY_LEN);
+        memcpy(s_mac_key, old_mac, KEY_LEN);
+        set_err("re-encrypt failed, previous master password kept");
+        return false;
+    }
+
+    wipe(old_salt, sizeof(old_salt));
+    wipe(old_enc, sizeof(old_enc));
+    wipe(old_mac, sizeof(old_mac));
+    set_err("ok");
+    Serial.println("[VAULT] master password changed");
+    return true;
 }
 
 // -----------------------------------------------------------------------------

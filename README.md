@@ -146,9 +146,11 @@ server is not re-registered (doing that used to attach the same handlers twice).
 | Status | AP instructions, or SSID / IP / gateway / channel / RSSI |
 | WiFi setup | AP name/password, AP-only toggle, join a network, forget |
 | Unlock | master password; also creates the vault when none exists |
-| Entries | list; **+** add, **X** lock the vault |
-| Entry | name, username, masked password (**Reveal** toggles), note, **Delete** |
-| New entry | tap a field to type, **Save** writes and re-encrypts the file |
+| Entries | list with **+** add, **⚙** vault settings, **X** lock |
+| Entry | name, username, masked password (**Reveal**), note, then **Reveal / Edit / Delete** |
+| New entry | tap a field to type; **Save** encrypts and writes the file |
+| Edit entry | same screen as New, prefilled; **Save** updates the entry |
+| Vault settings | entry count, **Change master password**, **Lock vault** |
 
 The vault re-locks itself after two minutes without touch input, and the master password is
 cleared from the text field as soon as it is used.
@@ -201,8 +203,10 @@ Flash: 56.2% (1,767,983 / 3,145,728)
   LVGL object is freed from inside its own event handler (`lv_obj_del_async`).
 * The setup portal is plain HTTP on the device's own access point: a phone talks to it directly,
   so there is no third party on the path.
-* Not implemented yet: search, categories, import/export, and changing the master password from
-  the UI (`vault_change_master()` exists but has no screen).
+* Changing the master password re-encrypts the vault: a fresh salt, fresh keys and a fresh IV are
+  generated and the whole file rewritten; if the write fails the previous key is restored so the
+  vault keeps opening with the old password.
+* Not implemented yet: search, categories, import/export.
 * A web unlock also leaves the vault open on the touchscreen (one vault, one state). The session
   cookie controls *web* access only.
 * The crypto path is compile-verified only — the first real unlock on hardware is the test.
