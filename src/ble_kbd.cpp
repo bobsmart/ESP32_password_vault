@@ -4,6 +4,7 @@
 #include "vault.h"
 
 #include <Arduino.h>
+#include <esp_mac.h>
 #include <NimBLEDevice.h>
 #include <NimBLEHIDDevice.h>
 
@@ -250,12 +251,37 @@ void ble_kbd_begin(const char* name) {
         Serial.println("[BT] GATT services registered (HID 0x1812 + device info + battery)");
     }
 
+    // A bond is tied to the device address: if the identity changes between boots the
+    // host can never re-pair or reconnect without being forgotten first. Pin it to a
+    // random *static* address derived from the chip MAC (top two bits set, as the spec
+    // requires) unless the controller offers a public one.
+    uint8_t mac[6] = { 0 };
+    esp_read_mac(mac, ESP_MAC_BT);   // the BT controller's own MAC
+    if (NimBLEDevice::setOwnAddrType(BLE_OWN_ADDR_PUBLIC)) {
+        Serial.println("[BT] identity: public address");
+    } else {
+        uint8_t rnd[6];
+        memcpy(rnd, mac, sizeof(rnd));
+        rnd[0] |= 0xC0;                   // random static marker
+        NimBLEDevice::setOwnAddr(rnd);
+        NimBLEDevice::setOwnAddrType(BLE_OWN_ADDR_RANDOM);
+        Serial.printf("[BT] identity: random static from MAC %02x:%02x:%02x:%02x:%02x:%02x\n",
+                      rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5]);
+    }
+
     NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
     adv->setAppearance(0x03C1);           // HID keyboard
     adv->addServiceUUID("1812");
-    adv->setName(name ? name : "CYD-Vault-KB");
-    adv->enableScanResponse(true);
-    adv->start();
+    adv->enableScanResponse(true);        // before setName(), so the name goes to the
+    adv->setName(name ? name : "CYD-Vault-KB");   // scan response and not the 31-byte adv
+
+    bool adv_ok = adv->start();
+    Serial.printf("[BT] advertising %s (adv payload %u bytes, limit 31)\n",
+                  adv_ok ? "started" : "FAILED",
+                  (unsigned)adv->getAdvertisementData().getPayload().size());
+    if (!adv_ok || !adv->isAdvertising()) {
+        Serial.println("[BT] the device will NOT be discoverable - check the adv payload length");
+    }
 
     xTaskCreatePinnedToCore(kb_task, "btkbd", 4096, nullptr, 2, nullptr, 0);
 
