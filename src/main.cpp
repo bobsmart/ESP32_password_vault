@@ -18,6 +18,8 @@
 
 #include <Arduino.h>
 #include <WiFi.h>
+#include <esp_bt.h>
+#include <nvs.h>
 #include <lvgl.h>
 
 #include "LGFX_CYD.h"
@@ -368,7 +370,12 @@ static void radio_confirm_cb(lv_event_t* e) {
                       s_radio_target == RADIO_BLE ? "Bluetooth" : "WiFi");
         lv_msgbox_close(mbox);
         lv_refr_now(NULL);
-        radio_switch_to(s_radio_target);        // does not return
+        if (!radio_switch_to(s_radio_target)) {   // does not return on success
+            if (s_lbl_status) {
+                lv_label_set_text_fmt(s_lbl_status,
+                    "mode not saved (NVS full?) - still on %s", radio_mode_name());
+            }
+        }
     } else {
         lv_msgbox_close(mbox);
         if (s_lbl_status) lv_label_set_text(s_lbl_status, "radio unchanged");
@@ -1765,10 +1772,22 @@ void setup(void) {
     radio_load();
     mem_log("boot");
 
+    // In WiFi mode Bluetooth is never initialised, but the ESP32 still reserves
+    // ~80 KB of DRAM for the BT controller because the library is linked in. That
+    // reservation is what made the heap look so small; hand it back before WiFi
+    // takes its share (BLE mode never runs this, so it keeps its reservation).
+    if (radio_is_wifi()) {
+        uint32_t before = ESP.getFreeHeap();
+        esp_bt_controller_mem_release(ESP_BT_MODE_BTDM);
+        Serial.printf("[MEM] Bluetooth reservation released: +%u bytes\n",
+                      (unsigned)(ESP.getFreeHeap() - before));
+        mem_log("after BT release");
+    }
+
     // Bring the WiFi driver up while the heap is still one large block. It wants
     // ~90 KB contiguous; allocating that after the SD driver, LVGL and the screens
     // have scattered the heap is how a join ends up failing with plenty of bytes
-    // free but no block big enough.
+    // free but no single block big enough.
     if (radio_is_wifi()) {
         WiFi.persistent(false);
         WiFi.mode(WIFI_STA);
@@ -1806,6 +1825,27 @@ void setup(void) {
     s_last_touch = millis();
     Serial.println("[UI] ready");
     mem_log("after screens");
+    {
+        lv_mem_monitor_t mon;
+        lv_mem_monitor(&mon);
+        Serial.printf("[MEM] lvgl pool: %u%% used, %u free, peak %u of %u\n",
+                      (unsigned)mon.used_pct, (unsigned)mon.free_size,
+                      (unsigned)mon.max_used, (unsigned)LV_MEM_SIZE);
+    }
+
+    // A full NVS silently drops settings (the PHY driver complains with 0x1105),
+    // and that is where the radio mode, AP credentials and WiFi details live.
+    {
+        nvs_stats_t st;
+        if (nvs_get_stats(NULL, &st) == ESP_OK) {
+            Serial.printf("[NVS] %u used, %u free, %u entries (%u namespaces)\n",
+                          (unsigned)st.used_entries, (unsigned)st.free_entries,
+                          (unsigned)st.total_entries, (unsigned)st.namespace_count);
+            if (st.free_entries < 20) {
+                Serial.println("[NVS] WARNING: almost full - settings may fail to save");
+            }
+        }
+    }
 
     // Exactly one radio: BLE and WiFi share the radio and the heap on the ESP32,
     // so only the mode stored in NVS is started (see include/radio.h).

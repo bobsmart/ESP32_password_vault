@@ -26,16 +26,28 @@ void radio_load(void) {
     Serial.printf("[RADIO] mode from NVS: %s\n", radio_mode_name());
 }
 
-void radio_switch_to(radio_mode_t mode) {
+bool radio_switch_to(radio_mode_t mode) {
     Preferences prefs;
-    prefs.begin(RADIO_NS, false);
-    prefs.putUChar(RADIO_KEY, (uint8_t)mode);
+    if (!prefs.begin(RADIO_NS, false)) {
+        Serial.println("[RADIO] cannot open NVS - staying in the current mode");
+        return false;
+    }
+
+    size_t written = prefs.putUChar(RADIO_KEY, (uint8_t)mode);
     prefs.end();
 
-    Serial.printf("[RADIO] switching to %s and restarting\n",
+    if (written == 0) {
+        // Restarting anyway would boot straight back into the old mode, which
+        // looks like the switch silently failed.
+        Serial.println("[RADIO] could not store the mode (NVS full?) - not restarting");
+        return false;
+    }
+
+    Serial.printf("[RADIO] stored %s, restarting\n",
                   mode == RADIO_BLE ? "Bluetooth" : "WiFi");
     Serial.flush();
 
     delay(300);
     ESP.restart();
+    return true;
 }

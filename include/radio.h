@@ -33,7 +33,8 @@ const char*  radio_mode_name(void);
 bool         radio_is_wifi(void);
 
 // Store the mode and restart so it takes effect with a clean heap.
-void radio_switch_to(radio_mode_t mode);
+// Returns false (without restarting) when the value could not be written.
+bool radio_switch_to(radio_mode_t mode);
 
 #ifdef __cplusplus
 }
