@@ -183,6 +183,27 @@ Calibration lives in `include/pin_config.h`:
 The first press after boot logs its raw values (`[TOUCH] first press: raw x=… y=…`), which is what
 you tune those four numbers against.
 
+## What the panel can and cannot do
+
+The device is a **reader**: it unlocks, shows entries and types them. Everything that changes the
+vault lives in the web UI, which needs WiFi mode.
+
+| Action | Panel | Web UI |
+| :--- | :---: | :---: |
+| Unlock (PIN or master password) | ✅ | ✅ |
+| Create the vault on a blank card | ✅ | ✅ |
+| List / detail / reveal a password | ✅ | ✅ |
+| Type a credential over BLE (➤) | ✅ | — |
+| Lock the vault | ✅ | ✅ |
+| Set / remove the unlock PIN | ✅ | ✅ |
+| **Add / edit / delete an entry** | — | ✅ |
+| **Change the master password** | — | ✅ |
+| **Import / export CSV or JSON** | — | ✅ |
+| Radio mode, WiFi setup | ✅ | ✅ (radio: panel only) |
+
+The entry list shows where to go (`add/edit at http://<ip>/`), and in Bluetooth mode it says that
+mode only types existing entries.
+
 ## Unlock PIN
 
 Entering a long master password on a resistive panel is painful, so the vault can also be opened
