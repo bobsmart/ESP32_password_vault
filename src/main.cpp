@@ -98,6 +98,10 @@ static lv_obj_t* s_btn_unlock_mode    = nullptr;  // "Use master password" / "Us
 static lv_obj_t* s_lbl_unlock_mode    = nullptr;
 static lv_obj_t* s_lbl_pin_row        = nullptr;  // vault settings: PIN state
 static lv_obj_t* s_lbl_list_hint      = nullptr;  // list screen: where entries are managed
+static lv_obj_t* s_btn_search         = nullptr;  // list screen: search row
+static lv_obj_t* s_lbl_search         = nullptr;
+static lv_obj_t* s_btn_search_clear   = nullptr;
+static char      s_search[24]         = {0};      // active filter, empty = show everything
 static lv_obj_t* s_btn_pin_remove     = nullptr;
 static lv_obj_t* s_ta_pin1            = nullptr;
 static lv_obj_t* s_ta_pin2            = nullptr;
@@ -281,9 +285,24 @@ static void modal_close(void) {
     s_modal_done = nullptr;
 }
 
+// true while a modal applies its value on every keystroke (search-as-you-type)
+static bool s_modal_live = false;
+
 static void kb_event_cb(lv_event_t* e) {
     lv_event_code_t code = lv_event_get_code(e);
     lv_obj_t* kb = lv_event_get_target(e);
+
+    if (code == LV_EVENT_VALUE_CHANGED && s_modal_live) {
+        // search-as-you-type: keep the modal open, apply the filter behind it
+        lv_obj_t* ta = lv_keyboard_get_textarea(kb);
+        if (ta && s_modal_target && s_modal_cap) {
+            const char* txt = lv_textarea_get_text(ta);
+            strncpy(s_modal_target, txt ? txt : "", s_modal_cap - 1);
+            s_modal_target[s_modal_cap - 1] = '\0';
+        }
+        if (s_modal_done) s_modal_done();
+        return;
+    }
 
     if (code == LV_EVENT_READY) {
         lv_obj_t* ta = lv_keyboard_get_textarea(kb);
@@ -301,7 +320,8 @@ static void kb_event_cb(lv_event_t* e) {
 }
 
 static void open_modal(const char* title, char* buf, size_t cap, bool secret,
-                       void (*done)(void)) {
+                       void (*done)(void), bool live = false) {
+    s_modal_live = live;
     modal_close();
 
     s_modal_target = buf;
@@ -851,23 +871,46 @@ static void list_item_cb(lv_event_t* e) {
     detail_open(idx);
 }
 
+static bool entry_matches(int idx) {
+    if (!s_search[0]) return true;
+    const vault_entry_t* en = vault_get(idx);
+    if (!en) return false;
+    // vport_contains_ci lives in vault_port.cpp so the host test can cover it
+    return vport_contains_ci(en->name, s_search) || vport_contains_ci(en->user, s_search) ||
+           vport_contains_ci(en->note, s_search);
+}
+
+static void refresh_list(void);
+
+static void search_changed(void) {
+    if (s_lbl_search) {
+        if (s_search[0]) lv_label_set_text_fmt(s_lbl_search, LV_SYMBOL_CLOSE " %s", s_search);
+        else             lv_label_set_text(s_lbl_search, LV_SYMBOL_EYE_OPEN " search entries");
+    }
+    if (s_btn_search_clear) {
+        if (s_search[0]) lv_obj_clear_flag(s_btn_search_clear, LV_OBJ_FLAG_HIDDEN);
+        else             lv_obj_add_flag(s_btn_search_clear, LV_OBJ_FLAG_HIDDEN);
+    }
+    refresh_list();
+}
+
+static void search_open_cb(lv_event_t* e) {
+    (void)e;
+    s_last_touch = millis();
+    open_modal("Search name, username or note", s_search, sizeof(s_search),
+               false, search_changed, true);
+}
+
+static void search_clear_cb(lv_event_t* e) {
+    (void)e;
+    s_last_touch = millis();
+    s_search[0] = '\0';
+    search_changed();
+}
+
 static void refresh_list(void) {
     if (!s_list) return;
     lv_obj_clean(s_list);
-
-    if (s_lbl_list_hint) {
-        if (radio_is_wifi()) {
-            const char* ip = wifi_ip();
-            if (wifi_state() == WIFI_STATE_STA && ip && ip[0]) {
-                lv_label_set_text_fmt(s_lbl_list_hint, "add/edit at http://%s/", ip);
-            } else {
-                lv_label_set_text(s_lbl_list_hint, "add/edit at http://192.168.4.1/ (AP mode)");
-            }
-        } else {
-            lv_label_set_text(s_lbl_list_hint,
-                              "add/edit in WiFi mode - this mode only types them");
-        }
-    }
 
     int n = vault_count();
     if (n == 0) {
@@ -876,9 +919,12 @@ static void refresh_list(void) {
         return;
     }
 
+    int shown = 0;
     for (int i = 0; i < n; i++) {
         const vault_entry_t* en = vault_get(i);
         if (!en) break;
+        if (!entry_matches(i)) continue;
+        shown++;
 
         char line[VAULT_NAME_LEN + VAULT_USER_LEN + 8];
         if (en->user[0]) snprintf(line, sizeof(line), " %s   (%s)", en->name, en->user);
@@ -908,11 +954,40 @@ static void refresh_list(void) {
         lv_obj_center(ai);
         lv_obj_add_event_cb(arrow, list_type_cb, LV_EVENT_CLICKED, (void*)(intptr_t)i);
     }
+
+    if (shown == 0) {
+        char msg[64];
+        snprintf(msg, sizeof(msg), " nothing matches '%s'", s_search);
+        lv_obj_t* b = lv_list_add_btn(s_list, LV_SYMBOL_WARNING, msg);
+        lv_obj_set_style_text_color(b, lv_color_hex(0xFFAA00), LV_PART_MAIN);
+    }
+
+    // the footer tells you what you are looking at
+    if (s_lbl_list_hint) {
+        if (s_search[0]) {
+            lv_label_set_text_fmt(s_lbl_list_hint, "%d of %d entries - " LV_SYMBOL_CLOSE " clears",
+                                  shown, n);
+            return;
+        }
+        if (radio_is_wifi()) {
+            const char* ip = wifi_ip();
+            if (wifi_state() == WIFI_STATE_STA && ip && ip[0]) {
+                lv_label_set_text_fmt(s_lbl_list_hint, "add/edit at http://%s/", ip);
+            } else {
+                lv_label_set_text(s_lbl_list_hint, "add/edit at http://192.168.4.1/ (AP mode)");
+            }
+        } else {
+            lv_label_set_text(s_lbl_list_hint,
+                              "add/edit in WiFi mode - this mode only types them");
+        }
+    }
 }
 
 
 
 static void lock_cb(lv_event_t* e) {
+    s_search[0] = '\0';      // a fresh unlock lists everything
+    search_changed();         // and the row goes back to 'search entries'
     (void)e;
     vault_lock();
     refresh_list();
@@ -1071,9 +1146,21 @@ static void build_list(void) {
     }, LV_EVENT_CLICKED, NULL);
     mk_button(s_scr_list, LV_SYMBOL_CLOSE, SCR_W - 38, 2, 33, TOP_H - 4, lock_cb, 0xFF6666);
 
+    // search row: tap to type, the list filters as you type
+    s_btn_search = mk_button(s_scr_list, "", 8, TOP_H, SCR_W - 16, 26, search_open_cb, 0x8888AA);
+    s_lbl_search = lv_label_create(s_btn_search);
+    lv_label_set_text(s_lbl_search, LV_SYMBOL_EYE_OPEN " search entries");
+    lv_obj_set_style_text_font(s_lbl_search, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_set_style_text_color(s_lbl_search, lv_color_hex(0xAAAACC), LV_PART_MAIN);
+    lv_obj_align(s_lbl_search, LV_ALIGN_LEFT_MID, 6, 0);
+
+    s_btn_search_clear = mk_button(s_scr_list, LV_SYMBOL_CLOSE, SCR_W - 40, TOP_H + 1, 30, 24,
+                                   search_clear_cb, 0xFF8888);
+    lv_obj_add_flag(s_btn_search_clear, LV_OBJ_FLAG_HIDDEN);
+
     s_list = lv_list_create(s_scr_list);
-    lv_obj_set_size(s_list, SCR_W, SCR_H - TOP_H - 16);
-    lv_obj_align(s_list, LV_ALIGN_TOP_MID, 0, TOP_H);
+    lv_obj_set_size(s_list, SCR_W, SCR_H - TOP_H - 30 - 16);
+    lv_obj_align(s_list, LV_ALIGN_TOP_MID, 0, TOP_H + 30);
     lv_obj_set_style_bg_color(s_list, lv_color_hex(0x101014), LV_PART_MAIN);
     lv_obj_set_style_border_width(s_list, 0, LV_PART_MAIN);
     lv_obj_set_style_pad_all(s_list, 2, LV_PART_MAIN);

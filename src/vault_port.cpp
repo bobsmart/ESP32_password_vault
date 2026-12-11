@@ -355,6 +355,22 @@ int vport_recolor_digits(const char* in, const char* rgb, char* out, size_t out_
     return (int)(o - out);
 }
 
+bool vport_contains_ci(const char* hay, const char* needle) {
+    if (!needle || !needle[0]) return true;
+    if (!hay) return false;
+
+    size_t nl = strlen(needle);
+    for (const char* h = hay; *h; h++) {
+        size_t i = 0;
+        while (i < nl && h[i] &&
+               tolower((unsigned char)h[i]) == tolower((unsigned char)needle[i])) {
+            i++;
+        }
+        if (i == nl) return true;
+    }
+    return false;
+}
+
 bool vport_looks_like_json(const char* text) {
     if (!text) return false;
     const char* p = skip_ws(text);

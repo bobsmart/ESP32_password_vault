@@ -37,6 +37,10 @@ int vport_parse_json(const char* text, vault_entry_t* out, int max);
 // Returns the number of bytes written, or -1 when the buffer is too small.
 int vport_recolor_digits(const char* in, const char* rgb, char* out, size_t out_size);
 
+// Case-insensitive substring test used by the on-device entry search
+// (ASCII folding only: non-ASCII bytes must match exactly). An empty needle matches.
+bool vport_contains_ci(const char* hay, const char* needle);
+
 // Does this look like JSON rather than CSV?
 bool vport_looks_like_json(const char* text);
 

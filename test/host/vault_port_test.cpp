@@ -274,6 +274,37 @@ int main(void) {
         }
     }
 
+    group("search matcher: case-insensitive substring");
+    {
+        CHECK(vport_contains_ci("GitHub", "git"));
+        CHECK(vport_contains_ci("GitHub", "HUB"));
+        CHECK(vport_contains_ci("GitHub", "tHu"));
+        CHECK(vport_contains_ci("GitHub", "GitHub"));
+        CHECK(!vport_contains_ci("GitHub", "xyz"));
+        CHECK(vport_contains_ci("GitHub", ""));          // empty filter shows everything
+        CHECK(vport_contains_ci("GitHub", nullptr));
+        CHECK(!vport_contains_ci(nullptr, "git"));
+        CHECK(vport_contains_ci(nullptr, ""));
+
+        // partial-match traps: a naive matcher restarts the needle mid-haystack
+        CHECK(vport_contains_ci("aaab", "aab"));
+        CHECK(vport_contains_ci("abababc", "ababc"));
+        CHECK(!vport_contains_ci("ab", "abc"));
+
+        // an empty haystack only matches an empty needle
+        CHECK(!vport_contains_ci("", "a"));
+        CHECK(vport_contains_ci("", ""));
+
+        // real entry fields, as searched on the device
+        CHECK(vport_contains_ci("work, main", "WORK"));
+        CHECK(vport_contains_ci("octocat@example.com", "example"));
+        CHECK(vport_contains_ci("P4ssw0rd!#2024", "2024"));
+
+        // digits and punctuation are matched literally
+        CHECK(!vport_contains_ci("P4ssw0rd", "p4ssw0rd!#"));
+        CHECK(vport_contains_ci("a-b_c=d", "-b_"));
+    }
+
     group("writers: buffer too small");
     {
         char tiny[40];

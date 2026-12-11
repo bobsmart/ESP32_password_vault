@@ -271,6 +271,25 @@ vault lives in the web UI, which needs WiFi mode.
 | **Import / export CSV or JSON** | — | ✅ |
 | Radio mode, WiFi setup | ✅ | ✅ (radio: panel only) |
 
+### Searching the list on the panel
+
+A search row sits under the title: tap it, type, and the list filters **as you type** — the modal
+stays open while the rows behind it narrow. It matches the **name, username and note**
+case-insensitively, so `hub`, `HUB` and `tHu` all find `GitHub` / `octocat`.
+
+```
+[ ✕ gitHub            ]      ← search row (✕ appears while a filter is active)
+  GitHub   (octocat)   [➤]
+  GitHub work          [➤]
+2 of 12 entries - ✕ clears   ← footer while filtering
+```
+
+- tap ✕ on the row (or clear the field) to list everything again; locking the vault also resets it
+- the footer switches from `add/edit at http://<ip>/` to `N of M entries - ✕ clears`
+- the matcher lives in `vault_port.cpp` (`vport_contains_ci`) so the host test covers the traps a
+  hand-written search hits: an empty needle must match everything, a NULL haystack must not crash,
+  and `aaab` must match `aab` (a naive matcher restarts the needle and misses it)
+
 The entry list shows where to go (`add/edit at http://<ip>/`), and in Bluetooth mode it says that
 mode only types existing entries.
 
