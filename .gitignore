@@ -46,6 +46,9 @@ Thumbs.db
 *.bin
 *.elf
 
+# merged images written to the project root by merge_bin.py -o
+*-merged.bin
+
 *.mp4
 *.tiff
 *.avi

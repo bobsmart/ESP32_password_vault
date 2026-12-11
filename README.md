@@ -161,6 +161,46 @@ while you are editing.
 > the air unencrypted — use the access-point mode or the touchscreen for that. This is a LAN
 > appliance, not an internet service; do not port-forward it.
 
+## Merged binary image (`merge_bin.py`)
+
+PlatformIO writes the bootloader, partition table, OTA selector and application as four files at four
+offsets. Some tools want one image flashed at `0x0` (the Espressif Flash Download Tool, ESP32 flashing
+guis, `esptool write_flash 0x0 …`). `merge_bin.py` builds that image:
+
+```bash
+pio run                       # build first, the script only merges
+python3 merge_bin.py          # -> .pio/build/cyd2usb/cyd2usb-merged.bin
+
+      offset       size  image
+  0x00001000      25040  bootloader (esp32)
+  0x00008000       3072  partition table
+  0x0000e000       8192  OTA selector (boot_app0)
+  0x00010000    2331840  application (app0)
+                2397376  total (2.29 MB)
+
+flash it with:
+  esptool --chip esp32 -p <PORT> -b 460800 write_flash \
+      --flash_mode qio --flash_freq 40m --flash_size 4MB 0x0 …/cyd2usb-merged.bin
+```
+
+It reads the offsets from the **built `partitions.bin`**, not from constants, so the app offset
+follows the partition table (and an app that no longer fits its partition is an error, not a brick).
+It also finds `boot_app0.bin` in the PlatformIO packages and refuses to write anything if two images
+would overlap, then reads every region back out of the merged file to verify it.
+
+| Option | Effect |
+| :--- | :--- |
+| `--env NAME` | environment (default: `default_envs` in `platformio.ini`) |
+| `-o PATH` | output file (default `<build>/<env>-merged.bin`) |
+| `--pad 4MB` | pad with `0xff` to a full flash (default: exact size) |
+| `--esptool [PATH]` | merge with Espressif's own `esptool merge-bin` instead |
+| `-v` | also print the decoded partition table |
+
+The two modes differ only in image **headers**: plain merge keeps each image exactly as built
+(a valid `0x0` image), while `--esptool` rewrites the flash-parameter byte and refreshes the appended
+SHA256 the way Espressif tooling does. Both were verified against the same inputs — the `--esptool`
+output is byte-identical to running `esptool merge-bin` by hand.
+
 ## Flash layout and the NVS budget
 
 The stock `huge_app.csv` layout is used **on purpose** — `nvs` 20 KB at 0x9000, `otadata` at
