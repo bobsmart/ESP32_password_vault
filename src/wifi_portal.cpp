@@ -191,7 +191,7 @@ static bool sta_connect(uint32_t timeout_ms) {
             s_state = WIFI_STATE_STA;
             snprintf(s_status, sizeof(s_status), "connected");
             Serial.printf("[WIFI] connected %s, gw %s, RSSI %d, ch %d\n",
-                          s_ip, s_gw, WiFi.RSSI(), WiFi.channel());
+                          s_ip, s_gw, (int)WiFi.RSSI(), (int)WiFi.channel());
             return true;
         }
         Serial.printf("[WIFI] attempt %d failed, status %d (heap %u)\n",
@@ -324,7 +324,7 @@ int wifi_scan(char out[][WIFI_SSID_LEN], int max) {
 
         strncpy(out[n], ssid.c_str(), WIFI_SSID_LEN - 1);
         out[n][WIFI_SSID_LEN - 1] = '\0';
-        Serial.printf("[WIFI]   %2d: %-24s %d dBm\n", n + 1, out[n], WiFi.RSSI(i));
+        Serial.printf("[WIFI]   %2d: %-24s %d dBm\n", n + 1, out[n], (int)WiFi.RSSI(i));
         n++;
     }
     WiFi.scanDelete();

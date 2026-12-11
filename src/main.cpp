@@ -90,7 +90,6 @@ static lv_obj_t* s_lbl_net_body = nullptr;   // AP / STA detail block
 static lv_obj_t* s_list         = nullptr;
 static lv_obj_t* s_ta_master    = nullptr;
 static lv_obj_t* s_ta_confirm   = nullptr;
-static lv_obj_t* s_btn_primary  = nullptr;   // "Unlock" or "Create vault"
 static lv_obj_t* s_lbl_unlock_title   = nullptr;
 static lv_obj_t* s_lbl_unlock_passcap = nullptr;
 static lv_obj_t* s_lbl_unlock_confcap = nullptr;
@@ -115,8 +114,6 @@ static lv_obj_t* s_lbl_ap_pass   = nullptr;
 static lv_obj_t* s_lbl_mode      = nullptr;
 static lv_obj_t* s_lbl_wifi_net  = nullptr;
 static lv_obj_t* s_lbl_wifi_msg  = nullptr;
-static char      s_wifi_edit_ssid[WIFI_SSID_LEN];
-static char      s_wifi_edit_pass[WIFI_PASS_LEN];
 static char      s_join_ssid[WIFI_SSID_LEN];
 static char      s_join_pass[WIFI_PASS_LEN];
 
@@ -132,7 +129,6 @@ static volatile bool s_wifi_job_busy = false;
 static volatile bool s_wifi_job_done = false;
 static volatile bool s_wifi_job_ok   = false;
 
-static lv_obj_t* s_detail_idx   = nullptr;   // unused handle keep-slot
 static int       s_detail_i     = -1;
 static bool      s_detail_show  = false;
 static lv_obj_t* s_lbl_d_name   = nullptr;
@@ -258,10 +254,15 @@ static lv_obj_t* mk_row(lv_obj_t* parent, int y, const char* caption, uint32_t c
     return b;
 }
 
+// Adding or removing a screen only means editing this list: the loop bound is
+// derived from the array, never hard-coded. (A hand-written bound once ran one
+// element past the array after a removal and hid a garbage pointer - instant
+// LoadProhibited on the first show_screen().)
 static void show_screen(lv_obj_t* target) {
-    lv_obj_t* all[7] = { s_scr_status, s_scr_unlock, s_scr_list, s_scr_detail,
-                         s_scr_wifi, s_scr_vsettings, s_scr_pinset };
-    for (int i = 0; i < 8; i++) {
+    lv_obj_t* all[] = { s_scr_status, s_scr_unlock, s_scr_list, s_scr_detail,
+                        s_scr_wifi, s_scr_vsettings, s_scr_pinset };
+
+    for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
         if (!all[i]) continue;
         if (all[i] == target) lv_obj_clear_flag(all[i], LV_OBJ_FLAG_HIDDEN);
         else                  lv_obj_add_flag(all[i], LV_OBJ_FLAG_HIDDEN);
@@ -1105,10 +1106,6 @@ static void build_detail(void) {
 // -----------------------------------------------------------------------------
 // Vault settings: change the master password (re-encrypts) and lock
 // -----------------------------------------------------------------------------
-static void vsettings_msg(const char* msg) {
-    if (s_lbl_vset) lv_label_set_text(s_lbl_vset, msg);
-}
-
 
 
 
@@ -1533,7 +1530,7 @@ static void lvgl_init(void) {
     tft.init();
     tft.setRotation(LCD_ROTATION);
     tft.setBrightness(255);
-    Serial.printf("[TFT] %dx%d\n", tft.width(), tft.height());
+    Serial.printf("[TFT] %dx%d\n", (int)tft.width(), (int)tft.height());
 
     lv_init();
 
