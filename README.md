@@ -450,11 +450,11 @@ Expected boot log:
 [SD] mounted, 7623 MB, type 2
 [SD] created /passwords
 [WIFI] AP 'CYD-Vault-8F3A' pass 'K7M4QPX2'
-[WIFI] stored ssid 'skynet' (configured)
+[WIFI] stored ssid 'your-wifi-ssid' (configured)
 [TFT] 320x240
 [UI] ready
-[WIFI] attempt 1/3 -> 'skynet'
-[WIFI] connected 192.168.86.42, gw 192.168.86.1, RSSI -61, ch 6
+[WIFI] attempt 1/3 -> 'your-wifi-ssid'
+[WIFI] connected 192.168.1.25, gw 192.168.1.1, RSSI -61, ch 6
 ```
 
 ```
