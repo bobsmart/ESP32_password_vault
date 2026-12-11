@@ -55,6 +55,37 @@ static void log_nvs(const char* tag) {
     }
 }
 
+// Keep the (small) default NVS partition usable without moving partitions around:
+// erase the namespaces this firmware does not own. WiFi credentials live in our
+// own namespace - that is what WiFi.persistent(false) is for - and "cydmedia" is
+// left over from the media-player firmware that used to live on this board.
+void radio_nvs_housekeeping(void) {
+    nvs_stats_t st;
+    if (nvs_get_stats(NULL, &st) != ESP_OK) return;
+
+    Serial.printf("[NVS] %u used, %u free of %u entries\n",
+                  (unsigned)st.used_entries, (unsigned)st.free_entries,
+                  (unsigned)st.total_entries);
+
+    if (st.free_entries >= 60) return;      // room enough, leave everything alone
+
+    static const char* junk[] = { "nvs.net80211", "cydmedia", "cydnet" };
+    for (size_t i = 0; i < sizeof(junk) / sizeof(junk[0]); i++) {
+        nvs_handle_t h;
+        if (nvs_open(junk[i], NVS_READWRITE, &h) != ESP_OK) continue;
+
+        if (nvs_erase_all(h) == ESP_OK && nvs_commit(h) == ESP_OK) {
+            Serial.printf("[NVS] freed the '%s' namespace\n", junk[i]);
+        }
+        nvs_close(h);
+    }
+
+    if (nvs_get_stats(NULL, &st) == ESP_OK) {
+        Serial.printf("[NVS] after housekeeping: %u used, %u free\n",
+                      (unsigned)st.used_entries, (unsigned)st.free_entries);
+    }
+}
+
 bool radio_switch_to(radio_mode_t mode) {
     Preferences prefs;
     if (!prefs.begin(RADIO_NS, false)) {

@@ -28,6 +28,9 @@ typedef enum {
 // Call once at boot, before any radio is started
 void         radio_load(void);
 
+// Free NVS namespaces this firmware does not own when the partition gets tight
+void         radio_nvs_housekeeping(void);
+
 radio_mode_t radio_mode(void);
 const char*  radio_mode_name(void);
 bool         radio_is_wifi(void);

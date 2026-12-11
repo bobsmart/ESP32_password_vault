@@ -1567,6 +1567,7 @@ void setup(void) {
 
     // which radio this boot uses: WiFi (web UI) or Bluetooth (HID keyboard)
     radio_load();
+    radio_nvs_housekeeping();     // free dead namespaces before a write needs the room
     mem_log("boot");
 
     // In WiFi mode Bluetooth is never initialised, but the ESP32 still reserves

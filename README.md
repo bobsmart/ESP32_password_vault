@@ -138,27 +138,39 @@ while you are editing.
 
 ## Flash layout and the NVS budget
 
-`partitions_cyd.csv` (custom, because the default starves NVS):
+The stock `huge_app.csv` layout is used **on purpose** — `nvs` 20 KB at 0x9000, `otadata` at
+0xE000, **`app0` at 0x10000**, coredump at 0x3F0000.
 
-| Partition | Offset | Size | Why |
-| :--- | :--- | :--- | :--- |
-| nvs | 0x9000 | 84 KB | 21 pages, ~2600 entries. The default 20 KB fills up with PHY calibration blobs + the Arduino WiFi namespace + our settings, after which writes fail — `phy_init: store_cal_data… (0x1105)` and *"mode not saved (NVS full?)"* are the same symptom |
-| otadata | 0x1E000 | 8 KB | |
-| app0 | 0x20000 | 3 MB | must start on a 0x10000 boundary, which is why the NVS growth pushes it here |
-| coredump | 0x320000 | 64 KB | |
+> Do not grow NVS by moving `app0`. It works on paper (`app0` only has to sit on a 0x10000
+> boundary), but it changes the app offset, and a half-applied layout — new partition table, image
+> still at the old offset — leaves the board dead with
+> `image at 0x20000 has invalid magic byte (nothing flashed here?)` and
+> `No bootable app partitions in the partition table`. That is a bricked-looking device for the sake
+> of 60 KB of flash the firmware does not otherwise use.
 
-There is **no SPIFFS partition**: the vault lives on the SD card, so that space belongs to NVS.
+NVS pressure is handled in software, where a mistake costs a log line instead of a boot:
 
-Because the layout changed, the **first flash after this must be a full write**:
+- `radio_nvs_housekeeping()` runs at boot. When fewer than 60 entries are free it erases the
+  namespaces this firmware does not own — `nvs.net80211` (WiFi credentials are kept in our own
+  namespace, which is what `WiFi.persistent(false)` is for) and `cydmedia`/`cydnet` from the
+  media-player firmware that used to live on this board.
+- `radio_switch_to()` retries the same reclaim once if the mode write still fails, then reports it.
+- The boot log accounts for the partition namespace by namespace:
+
+  ```
+  [NVS] 61 used, 241 free of 302 entries
+  [NVS]   cydvault       4 entries
+  [NVS]   nvs.net80211   12 entries
+  [NVS]   phy            45 entries
+  ```
+
+If the device ever does not boot after a partition experiment, the way back is a full erase and a
+clean rebuild — the vault is on the SD card, so nothing is lost but WiFi credentials and the radio
+mode:
 
 ```bash
-pio run -t erase && pio run -t upload     # erase clears NVS: WiFi credentials and the
-                                          # radio mode are re-entered, the vault on SD is untouched
+pio run -t fullclean && pio run -t erase && pio run -t upload
 ```
-
-`radio_switch_to()` also frees space before giving up: if the mode cannot be written, it erases the
-`nvs.net80211` namespace (this project keeps WiFi credentials itself, which is what
-`WiFi.persistent(false)` is for), retries once, and only then reports failure.
 
 At boot the partition is accounted for, namespace by namespace:
 
