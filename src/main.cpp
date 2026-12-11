@@ -29,6 +29,7 @@
 #include "vault_port.h"
 #include "ble_kbd.h"
 #include "hid_map.h"
+#include "radio.h"
 
 // -----------------------------------------------------------------------------
 // Display / LVGL plumbing
@@ -102,6 +103,8 @@ static lv_obj_t* s_ta_pin2            = nullptr;
 static lv_obj_t* s_lbl_pin_msg        = nullptr;
 static bool      s_unlock_pin_mode    = false;    // is the unlock field asking for a PIN?
 static lv_obj_t* s_lbl_bt_status      = nullptr;  // status screen: BLE keyboard state
+static lv_obj_t* s_btn_wifi_setup     = nullptr;  // hidden while the radio is in BLE mode
+static lv_obj_t* s_lbl_radio_btn      = nullptr;  // top bar toggle (WiFi <-> Bluetooth)
 static lv_obj_t* s_kb_unlock          = nullptr;
 
 // WiFi setup screen
@@ -350,8 +353,72 @@ static void open_modal(const char* title, char* buf, size_t cap, bool secret,
 // -----------------------------------------------------------------------------
 // Status screen
 // -----------------------------------------------------------------------------
+// One radio at a time: the toggle stores the choice and restarts, so each mode
+// starts with a clean heap instead of inheriting the other radio's fragments.
+// Switching restarts the device and locks the vault, so it asks first.
+static radio_mode_t s_radio_target = RADIO_BLE;
+
+static void radio_confirm_cb(lv_event_t* e) {
+    lv_obj_t* mbox = lv_event_get_current_target(e);
+    uint16_t btn = lv_msgbox_get_active_btn(mbox);
+
+    if (btn == 0) {
+        Serial.printf("[UI] radio switch confirmed -> %s\n",
+                      s_radio_target == RADIO_BLE ? "Bluetooth" : "WiFi");
+        lv_msgbox_close(mbox);
+        lv_refr_now(NULL);
+        radio_switch_to(s_radio_target);        // does not return
+    } else {
+        lv_msgbox_close(mbox);
+        if (s_lbl_status) lv_label_set_text(s_lbl_status, "radio unchanged");
+    }
+}
+
+static void radio_toggle_cb(lv_event_t* e) {
+    (void)e;
+    s_last_touch = millis();
+
+    s_radio_target = radio_is_wifi() ? RADIO_BLE : RADIO_WIFI;
+
+    static const char* btns[] = { "Switch", "Cancel", "" };
+    lv_obj_t* mbox = lv_msgbox_create(NULL,
+        s_radio_target == RADIO_BLE ? "Use Bluetooth?" : "Use WiFi?",
+        s_radio_target == RADIO_BLE
+            ? "WiFi turns off, the Bluetooth keyboard turns on, the device restarts and the "
+              "vault locks. The web interface and network management are unavailable in this mode."
+            : "Bluetooth turns off, WiFi turns on, the device restarts and the vault locks. "
+              "The web interface becomes available again.",
+        btns, true);
+
+    lv_obj_set_width(mbox, SCR_W - 40);
+    lv_obj_add_event_cb(mbox, radio_confirm_cb, LV_EVENT_VALUE_CHANGED, NULL);
+}
+
+static void refresh_radio_ui(void) {
+    bool wifi = radio_is_wifi();
+
+    if (s_lbl_radio_btn) {
+        lv_label_set_text(s_lbl_radio_btn, wifi ? LV_SYMBOL_WIFI : LV_SYMBOL_BLUETOOTH);
+        lv_obj_set_style_text_color(s_lbl_radio_btn,
+                                    lv_color_hex(wifi ? 0x00E5FF : 0x66DD88), LV_PART_MAIN);
+    }
+
+    // no network management exists in Bluetooth mode
+    if (s_btn_wifi_setup) {
+        if (wifi) lv_obj_clear_flag(s_btn_wifi_setup, LV_OBJ_FLAG_HIDDEN);
+        else      lv_obj_add_flag(s_btn_wifi_setup, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
 static void refresh_bt_status(void) {
     if (!s_lbl_bt_status) return;
+
+    if (radio_is_wifi()) {
+        lv_label_set_text(s_lbl_bt_status,
+            LV_SYMBOL_WIFI "  WiFi mode - Bluetooth off (tap " LV_SYMBOL_BLUETOOTH " to switch)");
+        lv_obj_set_style_text_color(s_lbl_bt_status, lv_color_hex(0x666677), LV_PART_MAIN);
+        return;
+    }
 
     if (ble_kbd_is_connected()) {
         lv_label_set_text(s_lbl_bt_status, LV_SYMBOL_BLUETOOTH "  Bluetooth: host connected");
@@ -364,12 +431,31 @@ static void refresh_bt_status(void) {
 
 static void refresh_status_texts(void) {
     if (!s_lbl_net_body) return;
+    refresh_radio_ui();
     refresh_bt_status();
 
     if (s_lbl_vault_btn) {
         lv_label_set_text(s_lbl_vault_btn,
                           vault_storage_ok() ? LV_SYMBOL_KEYBOARD "  Vault"
                                              : LV_SYMBOL_WARNING "  No SD card");
+    }
+
+    if (!radio_is_wifi()) {
+        char buf[240];
+        snprintf(buf, sizeof(buf),
+                 "Bluetooth keyboard mode\n\n"
+                 "Pair from the host:\n"
+                 "    CYD-Vault-%04X\n\n"
+                 "Then tap the green arrow next to a\n"
+                 "credential to type it:\n"
+                 "    username, TAB, password",
+                 (unsigned)(ESP.getEfuseMac() & 0xFFFF));
+        lv_label_set_text(s_lbl_net_body, buf);
+        if (s_lbl_status) {
+            lv_label_set_text(s_lbl_status,
+                              "WiFi is off - tap " LV_SYMBOL_WIFI " to switch back");
+        }
+        return;
     }
 
     if (wifi_state() == WIFI_STATE_STA) {
@@ -633,7 +719,9 @@ static void unlock_back_cb(lv_event_t* e) {
     (void)e;
     if (s_ta_master) lv_textarea_set_text(s_ta_master, "");
     if (s_ta_confirm) lv_textarea_set_text(s_ta_confirm, "");
-    web_ui_begin();          // management UI on port 80, both AP and station mode
+    if (radio_is_wifi()) {
+        web_ui_begin();      // management UI on port 80, both AP and station mode
+    }
 
     refresh_status_texts();
     show_screen(s_scr_status);
@@ -651,6 +739,15 @@ static void type_credential(int idx) {
 
     const vault_entry_t* en = vault_get(idx);
     if (!en) return;
+
+    if (radio_is_wifi()) {
+        if (s_lbl_status) {
+            lv_label_set_text(s_lbl_status,
+                "Bluetooth is off - tap the " LV_SYMBOL_BLUETOOTH " button to switch modes");
+        }
+        Serial.println("[UI] type requested in WiFi mode");
+        return;
+    }
 
     if (!ble_kbd_is_connected()) {
         if (s_lbl_status) {
@@ -915,8 +1012,13 @@ static void build_status(void) {
     lv_obj_t* vb = mk_button(s_scr_status, LV_SYMBOL_KEYBOARD "  Vault", 8, SCR_H - 76, 148, 32,
                              vault_button_cb, 0x00E5FF);
     s_lbl_vault_btn = lv_obj_get_child(vb, 0);
-    mk_button(s_scr_status, LV_SYMBOL_WIFI "  WiFi setup", 164, SCR_H - 76, 148, 32,
-              wifi_setup_cb, 0x00E5FF);
+    s_btn_wifi_setup = mk_button(s_scr_status, LV_SYMBOL_WIFI "  WiFi setup", 164,
+                                 SCR_H - 76, 148, 32, wifi_setup_cb, 0x00E5FF);
+
+    // top-right: one tap moves the radio between WiFi and Bluetooth (reboots)
+    lv_obj_t* rb = mk_button(s_scr_status, LV_SYMBOL_WIFI, SCR_W - 40, 2, 34, TOP_H - 4,
+                             radio_toggle_cb, 0x8888AA);
+    s_lbl_radio_btn = lv_obj_get_child(rb, 0);
 
     s_lbl_bt_status = lv_label_create(s_scr_status);
     lv_label_set_text(s_lbl_bt_status, "");
@@ -1417,7 +1519,7 @@ static void refresh_wifi_screen(void) {
 
     if (s_lbl_wifi_net) {
         char buf[96];
-        if (wifi_state() == WIFI_STATE_STA) {
+    if (wifi_state() == WIFI_STATE_STA) {
             snprintf(buf, sizeof(buf), "%s  -  %s", wifi_ssid(), wifi_ip());
         } else if (wifi_is_configured()) {
             snprintf(buf, sizeof(buf), "saved: %s (not connected)", wifi_ssid());
@@ -1568,7 +1670,9 @@ static void forget_cb(lv_event_t* e) {
 static void wifi_back_cb(lv_event_t* e) {
     (void)e;
     s_last_touch = millis();
-    web_ui_begin();          // management UI on port 80, both AP and station mode
+    if (radio_is_wifi()) {
+        web_ui_begin();      // management UI on port 80, both AP and station mode
+    }
 
     refresh_status_texts();
     show_screen(s_scr_status);
@@ -1644,6 +1748,9 @@ void setup(void) {
     Serial.println();
     Serial.println("=== CYD password vault ===");
 
+    // which radio this boot uses: WiFi (web UI) or Bluetooth (HID keyboard)
+    radio_load();
+
     // ---- storage ----
     // Display and touch buses are owned by LovyanGFX, so bring it up first and let
     // the SD driver have its own SPI instance afterwards.
@@ -1667,31 +1774,35 @@ void setup(void) {
     build_pin_setup();
     build_master();
 
-    web_ui_begin();          // management UI on port 80, both AP and station mode
-
     refresh_status_texts();
     show_screen(s_scr_status);
 
     s_last_touch = millis();
     Serial.println("[UI] ready");
 
-    // BLE HID keyboard: named after the access point so the paired host shows a
-    // familiar name ("CYD-Vault-F0A4"). Started before WiFi so it is discoverable
-    // even when no network is reachable.
-    {
-        char bt_name[24];
-        const char* ap = wifi_ap_ssid();
-        if (ap && strlen(ap) > 4 && strlen(ap) <= 20) snprintf(bt_name, sizeof(bt_name), "%s", ap);
-        else                                            snprintf(bt_name, sizeof(bt_name), "CYD-Vault-KB");
-        ble_kbd_begin(bt_name);
-    }
+    // Exactly one radio: BLE and WiFi share the radio and the heap on the ESP32,
+    // so only the mode stored in NVS is started (see include/radio.h).
+    if (radio_is_wifi()) {
+        web_ui_begin();      // management UI on port 80, both AP and station mode
 
-    // associate on core 0: three attempts can take 20+ s, which must not freeze LVGL
-    xTaskCreatePinnedToCore([](void*) {
-        wifi_begin();
-        Serial.printf("[BOOT] wifi state: %s\n", wifi_state_text());
-        vTaskDelete(nullptr);
-    }, "wifi", 8192, nullptr, 1, nullptr, 0);
+        // associate on core 0: three attempts can take 20+ s, which must not freeze LVGL
+        xTaskCreatePinnedToCore([](void*) {
+            wifi_begin();
+            Serial.printf("[BOOT] wifi state: %s\n", wifi_state_text());
+            vTaskDelete(nullptr);
+        }, "wifi", 8192, nullptr, 1, nullptr, 0);
+
+        Serial.println("[RADIO] WiFi mode: web UI on, Bluetooth off");
+    } else {
+        // Same suffix scheme as the access point, but read from the MAC: in this
+        // mode WiFi is never started, so its NVS-cached name is not loaded yet.
+        char bt_name[24];
+        snprintf(bt_name, sizeof(bt_name), "CYD-Vault-%04X",
+                 (unsigned)(ESP.getEfuseMac() & 0xFFFF));
+
+        ble_kbd_begin(bt_name);
+        Serial.println("[RADIO] Bluetooth mode: HID keyboard on, WiFi off");
+    }
 }
 
 void loop(void) {

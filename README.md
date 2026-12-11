@@ -34,6 +34,26 @@ or at `http://192.168.4.1/` in AP mode. Nothing to install; it works from a phon
 | `/lock` | lock the vault and drop the browser session |
 | `/wifi` | network mode toggle (stay an AP / rejoin the saved network), scan and join, rename/re-key the access point, forget the saved network |
 
+### One radio at a time: WiFi or Bluetooth
+
+BLE and WiFi share the radio *and* the heap on the ESP32, so the device runs **only one of them**
+and remembers the choice in NVS. The **WiFi / Bluetooth icon** in the status bar switches modes;
+it asks for confirmation because switching restarts the device.
+
+| Mode | Radio | Web UI | Vault | Arrows |
+| :--- | :--- | :--- | :--- | :--- |
+| **WiFi** (default) | station + AP | on | yes | report that Bluetooth is off |
+| **Bluetooth** | BLE HID keyboard | off | yes | type the credential |
+
+In Bluetooth mode there is no network at all, so the `WiFi setup` button is hidden and the status
+screen shows the pairing instructions instead of connection details.
+
+The switch is implemented as *store + `ESP.restart()`* rather than a live teardown
+(`include/radio.h`): tearing NimBLE down and bringing esp_wifi up in the same boot tends to leave
+the heap fragmented and occasionally wedges the coexistence layer. A restart costs about three
+seconds and guarantees the chosen radio starts from a clean heap — the vault is locked afterwards,
+so the PIN (or master password) is needed again.
+
 ### Bluetooth keyboard (type a credential into another device)
 
 The CYD also advertises itself as a **BLE HID keyboard** named after its access point
