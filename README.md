@@ -30,8 +30,13 @@ or at `http://192.168.4.1/` in AP mode. Nothing to install; it works from a phon
 | `/` | unlock form, then the entry list (name, username, note preview) |
 | `/new`, `/edit?id=N` | create or edit an entry: name, username, password, **notes**; the password field has a show toggle |
 | `/save`, `/delete` | write or remove an entry (re-encrypts the file) |
+| `/settings` | same as the display's vault settings: entry count, **change master password** (re-encrypts), **lock** |
 | `/lock` | lock the vault and drop the browser session |
-| `/wifi` | scan and join a network, rename/re-key the access point, forget the saved network |
+| `/wifi` | network mode toggle (stay an AP / rejoin the saved network), scan and join, rename/re-key the access point, forget the saved network |
+
+The web UI now mirrors the device's own screens one-for-one: everything the touchscreen can do
+can also be done from a browser, including changing the master password and switching between
+AP-only and station mode.
 
 A browser must unlock the vault itself, even when it is already open on the touchscreen: the
 session is a random 64-bit token in an `HttpOnly` cookie, expiring after 10 minutes of inactivity.
@@ -172,7 +177,7 @@ server is not re-registered (doing that used to attach the same handlers twice).
 | Entry | name, username, masked password (**Reveal**), note, then **Reveal / Edit / Delete** |
 | New entry | tap a field to type; **Save** encrypts and writes the file |
 | Edit entry | same screen as New, prefilled; **Save** updates the entry |
-| Vault settings | entry count, **Change master password**, **Lock vault** |
+| Vault settings | entry count, **Change master password**, **Lock vault** (also on the web at `/settings`) |
 
 The vault re-locks itself after two minutes without touch input, and the master password is
 cleared from the text field as soon as it is used.

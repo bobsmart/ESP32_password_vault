@@ -131,6 +131,7 @@ static String head(const String& title) {
 
 static String nav(bool session) {
     String n = "<div class='nav'><a href='/" + qs() + "'>Vault</a>"
+               "<a href='/settings" + qs() + "'>Settings</a>"
                "<a href='/wifi" + qs() + "'>WiFi</a>";
     if (session) n += "<a href='/lock" + qs() + "'>Lock</a>";
     n += "</div>";
@@ -371,6 +372,70 @@ static void handle_delete(void) {
 }
 
 // -----------------------------------------------------------------------------
+// Vault settings page — same actions as the display: change master password, lock
+// -----------------------------------------------------------------------------
+static void page_settings(const char* msg, bool ok) {
+    String p = head("Vault settings");
+    p += nav(true);
+    p += F("<h1>Vault settings</h1>");
+
+    if (msg && msg[0]) {
+        p += "<div class='msg " + String(ok ? "ok" : "err") + "'>" + esc(msg) + "</div>";
+    }
+
+    p += F("<div class='card'><div class='row'><div class='name'>Entries</div>"
+           "<div class='user'>");
+    p += String(vault_count());
+    p += F(" stored</div></div></div>");
+
+    p += F("<h2>Change master password</h2>"
+           "<form method='POST' action='/settings/master'>");
+    p += token_field();
+    p += F("<label>New master password (min 6 characters)</label>"
+           "<input name='pass' type='password'>"
+           "<label>Repeat it</label>"
+           "<input name='pass2' type='password'>"
+           "<p><button type='submit'>Change and re-encrypt</button></p></form>"
+           "<p class='user'>The whole vault is re-encrypted with a new key: fresh salt, fresh "
+           "PBKDF2 keys, fresh IV. If the write fails the previous password keeps working.</p>");
+
+    p += F("<h2>Lock</h2><form method='POST' action='/lock'>");
+    p += token_field();
+    p += F("<button class='btn red' type='submit'>Lock the vault</button></form>");
+
+    p += F("</body></html>");
+    s_srv.send(200, "text/html", p);
+}
+
+static void handle_settings(void) {
+    if (!session_ok()) { redirect("/"); return; }
+    page_settings(NULL, true);
+}
+
+static void handle_settings_master(void) {
+    if (!session_ok()) { redirect("/"); return; }
+
+    String p1 = s_srv.arg("pass");
+    String p2 = s_srv.arg("pass2");
+
+    Serial.printf("[WEB] POST /settings/master (%u chars)\n", (unsigned)p1.length());
+
+    if (p1.length() < VAULT_MASTER_MIN) {
+        page_settings("New password must be at least 6 characters", false);
+        return;
+    }
+    if (p1 != p2) {
+        page_settings("The two passwords do not match", false);
+        return;
+    }
+    if (!vault_change_master(p1.c_str())) {
+        page_settings(vault_last_error(), false);
+        return;
+    }
+    page_settings("Master password changed, vault re-encrypted", true);
+}
+
+// -----------------------------------------------------------------------------
 // WiFi page
 // -----------------------------------------------------------------------------
 static void page_wifi(const char* msg) {
@@ -390,6 +455,20 @@ static void page_wifi(const char* msg) {
              "<div class='user'>SSID " + esc(wifi_ap_ssid()) + " &middot; password " +
              esc(wifi_ap_pass()) + "</div></div>";
     }
+
+    // mode toggle, same as the "AP mode" row on the display
+    p += F("<h2>Mode</h2><form method='POST' action='/wifi/mode'>");
+    p += token_field();
+    if (wifi_is_ap_only()) {
+        p += F("<div class='card'><div class='row'><div class='name'>Access point only</div>"
+               "<div class='user'>stored network is not used</div></div>"
+               "<button class='btn small' type='submit'>Rejoin the saved network</button></div>");
+    } else {
+        p += F("<div class='card'><div class='row'><div class='name'>Station mode</div>"
+               "<div class='user'>joining a network when one is saved</div></div>"
+               "<button class='btn small' type='submit'>Stay in AP mode</button></div>");
+    }
+    p += F("</form>");
 
     p += F("<h2>Join a network</h2>");
     static char ssids[16][WIFI_SSID_LEN];
@@ -462,6 +541,25 @@ static void handle_wifi_ap(void) {
     page_wifi("Access point updated - reconnect with the new credentials");
 }
 
+static void handle_wifi_mode(void) {
+    bool to_ap_only = !wifi_is_ap_only();
+
+    String p = head("Switching");
+    p += nav(false);
+    p += F("<h1>Switching mode</h1><div class='msg ok'>");
+    p += to_ap_only ? F("Staying in access point mode. The station link is being dropped; "
+                        "reconnect to the access point to reach this page again.")
+                    : F("Rejoining the saved network. If it works the device answers on its "
+                        "LAN address, otherwise the access point comes back.");
+    p += F("</div></body></html>");
+    s_srv.send(200, "text/html", p);
+    s_srv.client().flush();
+    delay(400);
+
+    Serial.printf("[WEB] switching to %s\n", to_ap_only ? "AP only" : "station");
+    wifi_set_ap_only(to_ap_only);
+}
+
 static void handle_wifi_forget(void) {
     wifi_forget();
     page_wifi("Saved network removed - the access point is back up");
@@ -487,7 +585,12 @@ static void register_routes(void) {
     s_srv.on("/save",    HTTP_POST, handle_save);
     s_srv.on("/delete",  HTTP_POST, handle_delete);
 
+    s_srv.on("/settings",        HTTP_GET,  handle_settings);
+    s_srv.on("/settings/master", HTTP_POST, handle_settings_master);
+    s_srv.on("/lock",            HTTP_POST, handle_lock);
+
     s_srv.on("/wifi",        HTTP_GET,  handle_wifi);
+    s_srv.on("/wifi/mode",   HTTP_POST, handle_wifi_mode);
     s_srv.on("/wifi/join",   HTTP_POST, handle_wifi_join);
     s_srv.on("/wifi/ap",     HTTP_POST, handle_wifi_ap);
     s_srv.on("/wifi/forget", HTTP_POST, handle_wifi_forget);
