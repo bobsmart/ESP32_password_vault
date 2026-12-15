@@ -226,10 +226,29 @@ post-build action merges automatically, so `pio run` leaves a merged image next 
 and `.github/workflows/build.yml` builds and uploads that file on every tag (`v*`) — a firmware
 release with the merged image attached.
 
-The file name is **not** hardcoded in the script: `[env] custom_merge_output`
-(here `esp32-vault-cyd.bin`) is read by both the hook and the CLI, so the name the workflow uploads
-and the name the build writes cannot drift apart. Remove the option and it falls back to
-`firmware_merged.bin`.
+The file name is **not** hardcoded in the script: each environment sets
+`custom_merge_output` (here `esp32-vault-cyd.bin`) and both the hook and the CLI read it, so the name
+the workflow uploads and the name the build writes cannot drift apart. Without the option the script
+falls back to `esp32-vault-<env>.bin`.
+
+### One release, one binary per platform
+
+Names describe the hardware, not the PlatformIO environment:
+
+| Target | Environment | Release asset |
+| :--- | :--- | :--- |
+| ESP32-2432S028R "Cheap Yellow Display" | `cyd2usb` | `esp32-vault-cyd.bin` |
+
+Adding a board is three edits and no pipeline work:
+
+1. an `[env:<name>]` section in `platformio.ini`,
+2. `custom_merge_output = esp32-vault-<hardware>.bin` in that section,
+3. one row in the `matrix.include` of `.github/workflows/build.yml`.
+
+Each row builds its environment, uploads an artifact named `esp32-vault-<platform>`, and attaches its
+own binary to the tag's release — so one tag publishes every platform's image side by side. The
+workflow fails (rather than publishing an empty release) if the expected file is missing, which is
+exactly what happened to v1.0.2 when the workflow and the build disagreed about the name.
 
 It reads the offsets from the **built `partitions.bin`**, not from constants, so the app offset
 follows the partition table (and an app that no longer fits its partition is an error, not a brick).
