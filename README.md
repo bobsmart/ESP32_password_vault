@@ -17,8 +17,7 @@ an on-screen SSID/password so it can be configured from a phone.
 | Storage | microSD on SPI — CS 5, MOSI 23, MISO 19, SCLK 18 |
 | Extras | RGB LED (4/16/17), LDR (34) |
 
-Everything board-specific lives in `include/pin_config.h` and `include/LGFX_CYD.h`, carried over
-from the earlier media-player work on this branch.
+Everything board-specific lives in `include/pin_config.h` and `include/LGFX_CYD.h`
 
 ## Web interface
 
