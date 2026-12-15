@@ -26,8 +26,10 @@ Usage
     python3 merge_bin.py --pad 4MB             # pad the image to a full 4 MB
     python3 merge_bin.py -o dist/cyd.bin -v    # custom output, verbose
 
-Output defaults to `<build>/firmware_merged.bin` and the script prints the exact
-esptool command for it. Exit codes: 0 ok, 1 failure, 2 usage.
+Output defaults to `<build>/<custom_merge_output>` (`[env]` in platformio.ini, which
+this repo sets to `esp32-vault-cyd.bin` because that is what the release workflow
+uploads; it falls back to `firmware_merged.bin`). The script prints the exact esptool
+command for the file it wrote. Exit codes: 0 ok, 1 failure, 2 usage.
 
 It also works as a PlatformIO extra script:
 
@@ -158,7 +160,9 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--env", help="PlatformIO environment (default: default_envs from platformio.ini)")
     ap.add_argument("--project-dir", default=".", help="project root (default: current directory)")
     ap.add_argument("--build-dir", help="override the build directory (default: <project>/.pio/build/<env>)")
-    ap.add_argument("-o", "--output", help="output file (default: <build>/firmware_merged.bin)")
+    ap.add_argument("-o", "--output",
+                    help="output file (default: <build>/<custom_merge_output from platformio.ini, "
+                         "else firmware_merged.bin>)")
     ap.add_argument("--pad", metavar="SIZE", help="pad the image to this size, e.g. 4MB (default: exact size)")
     ap.add_argument("--flash-mode", help="override the flash mode reported in the esptool hint")
     ap.add_argument("--flash-freq", help="override the flash frequency in the esptool hint")
@@ -229,7 +233,11 @@ def main(argv: list[str]) -> int:
             return 1
         end_of = offset + size
 
-    out = args.output or os.path.join(build, "firmware_merged.bin")
+    # the workflow uploads this name, so it lives in platformio.ini ([env]
+    # custom_merge_output) rather than being hardcoded in two repositories' worth
+    # of files that drift apart
+    out_name = settings.get("custom_merge_output") or "firmware_merged.bin"
+    out = args.output or os.path.join(build, out_name)
 
     if args.esptool:
         tool = args.esptool
