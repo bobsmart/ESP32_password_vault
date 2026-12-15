@@ -355,6 +355,161 @@ int vport_recolor_digits(const char* in, const char* rgb, char* out, size_t out_
     return (int)(o - out);
 }
 
+// -----------------------------------------------------------------------------
+// Password generation
+// -----------------------------------------------------------------------------
+static const char kLower[]   = "abcdefghijklmnopqrstuvwxyz";
+static const char kUpper[]   = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+static const char kDigit[]   = "0123456789";
+// no quote, backslash or space: keeps CSV, HTML and shell round-trips honest
+static const char kSpecial[] = "!@#$%^&*()-_=+[]{}:;,.?/<>~";
+
+// Uniform draw in [0, n) using rejection sampling; rng() % n is biased when n does
+// not divide 2^32, which is exactly the mistake a generator must not make.
+static unsigned pick_index(uint32_t (*rng)(void), unsigned n) {
+    uint32_t limit = 0xFFFFFFFFu - (0xFFFFFFFFu % n);
+    for (;;) {
+        uint32_t r = rng();
+        if (r < limit) return (unsigned)(r % n);
+    }
+}
+
+int vport_generate_password(char* out, size_t out_size, int length, unsigned classes,
+                            uint32_t (*rng)(void)) {
+    if (!out || out_size == 0 || !rng) return -1;
+    if (length < VP_PASS_MIN || length > VP_PASS_MAX) return -1;
+    if ((size_t)length + 1 > out_size) return -1;
+
+    classes &= VP_CLASS_ALL;
+    if (classes == 0) return -1;
+
+    const char* sets[4];
+    size_t sizes[4];
+    int used = 0;
+    if (classes & VP_CLASS_LOWER)   { sets[used] = kLower;   sizes[used] = sizeof(kLower) - 1;   used++; }
+    if (classes & VP_CLASS_UPPER)   { sets[used] = kUpper;   sizes[used] = sizeof(kUpper) - 1;   used++; }
+    if (classes & VP_CLASS_DIGIT)   { sets[used] = kDigit;   sizes[used] = sizeof(kDigit) - 1;   used++; }
+    if (classes & VP_CLASS_SPECIAL) { sets[used] = kSpecial; sizes[used] = sizeof(kSpecial) - 1; used++; }
+
+    if (length < used) return -1;      // one character per selected class at minimum
+
+    char pool[100];
+    size_t pool_len = 0;
+    for (int i = 0; i < used; i++) {
+        memcpy(pool + pool_len, sets[i], sizes[i]);
+        pool_len += sizes[i];
+    }
+
+    // one guaranteed character per selected class ...
+    for (int i = 0; i < used; i++) {
+        out[i] = sets[i][pick_index(rng, (unsigned)sizes[i])];
+    }
+    // ... the rest from the whole pool
+    for (int i = used; i < length; i++) {
+        out[i] = pool[pick_index(rng, (unsigned)pool_len)];
+    }
+    out[length] = '\0';
+
+    // Fisher-Yates so the guaranteed characters are not always at the front
+    for (int i = length - 1; i > 0; i--) {
+        unsigned j = pick_index(rng, (unsigned)(i + 1));
+        char t = out[i];
+        out[i] = out[j];
+        out[j] = t;
+    }
+    return length;
+}
+
+// -----------------------------------------------------------------------------
+// Password rotation history in the note field
+// -----------------------------------------------------------------------------
+#define HISTORY_MARK "prev: "
+#define HISTORY_SEP  " | "
+#define HISTORY_MAX  4
+
+// Split "user text | prev: a | prev: b" into the user's own text and the entries,
+// append the new entry, drop the oldest until it fits, and write it back.
+void vport_append_password_history(char* note, size_t note_size,
+                                   const char* old_pass, int max_history) {
+    if (!note || note_size < 24 || !old_pass || !old_pass[0]) return;
+    if (max_history < 1) max_history = 1;
+    if (max_history > HISTORY_MAX) max_history = HISTORY_MAX;
+
+    char user[VAULT_NOTE_LEN];
+    char hist[HISTORY_MAX][VAULT_PASS_LEN + 16];
+    int  hist_n = 0;
+    user[0] = '\0';
+
+    const char* first = strstr(note, HISTORY_MARK);
+    if (first) {
+        size_t ulen = (size_t)(first - note);
+        while (ulen > 0 && (note[ulen - 1] == ' ' || note[ulen - 1] == '|')) ulen--;
+        if (ulen >= sizeof(user)) ulen = sizeof(user) - 1;
+        memcpy(user, note, ulen);
+        user[ulen] = '\0';
+
+        const char* p = first;
+        while (p && *p && hist_n < HISTORY_MAX) {
+            const char* next = strstr(p + strlen(HISTORY_MARK), HISTORY_MARK);
+            size_t len = next ? (size_t)(next - p) : strlen(p);
+            while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '|')) len--;
+            if (len >= sizeof(hist[0])) len = sizeof(hist[0]) - 1;
+            memcpy(hist[hist_n], p, len);
+            hist[hist_n][len] = '\0';
+            hist_n++;
+            p = next;
+        }
+    } else {
+        size_t ulen = strlen(note);
+        if (ulen >= sizeof(user)) ulen = sizeof(user) - 1;
+        memcpy(user, note, ulen);
+        user[ulen] = '\0';
+    }
+
+    char entry[VAULT_PASS_LEN + 16];
+    int en = snprintf(entry, sizeof(entry), HISTORY_MARK "%s", old_pass);
+    if (en <= 0 || (size_t)en >= sizeof(entry)) return;
+
+    // keep at most max_history - 1 old entries so there is room for the new one
+    int start = (hist_n > max_history - 1) ? hist_n - (max_history - 1) : 0;
+
+    for (;;) {
+        char out[VAULT_NOTE_LEN * 2];
+        size_t o = 0;
+        bool ok = true;
+
+        #define PUT(text) do {                                  \
+            size_t l_ = strlen(text);                           \
+            if (o + l_ >= sizeof(out)) { ok = false; }          \
+            else { memcpy(out + o, (text), l_); o += l_; }      \
+        } while (0)
+
+        if (user[0]) PUT(user);
+        for (int i = start; i < hist_n; i++) {
+            if (o) PUT(HISTORY_SEP);
+            PUT(hist[i]);
+        }
+        if (o) PUT(HISTORY_SEP);
+        PUT(entry);
+        #undef PUT
+
+        if (ok && o < note_size) {
+            out[o] = '\0';
+            memcpy(note, out, o + 1);
+            return;
+        }
+        if (start < hist_n) {
+            start++;                            // drop the oldest password first
+        } else if (strlen(user) > 12) {
+            user[strlen(user) - 1] = '\0';     // then trim the user's text, one
+        } else if (user[0]) {                   // character at a time, keeping a
+            user[0] = '\0';                    // short stub for as long as possible
+        } else {
+            return;                             // the bare entry cannot fit either
+        }
+    }
+}
+
 bool vport_contains_ci(const char* hay, const char* needle) {
     if (!needle || !needle[0]) return true;
     if (!hay) return false;

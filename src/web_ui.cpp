@@ -265,9 +265,31 @@ static void page_form(int idx) {
     p += F("'>");
 
     p += F("<label>Password</label>"
-           "<input name='pass' id='pw' type='password' value='");
+           "<div style='display:flex;gap:8px;align-items:stretch'>"
+           "<input name='pass' id='pw' type='password' style='flex:1' value='");
     p += editing ? esc(e->pass) : "";
     p += F("'>"
+           // circular-arrow generator: fills the field, does not submit the form
+           "<button type='button' class='btn small' title='generate a password' "
+           "onclick='genPw()' style='font-size:1.15rem;padding:0 12px'>&#8635;</button>"
+           "</div>"
+           "<div class='card' style='padding:8px;margin:6px 0 10px'>"
+           "<div style='display:flex;gap:10px;flex-wrap:wrap;align-items:center;"
+           "font-size:.85rem'>"
+           "<label style='margin:0'>length "
+           "<input id='genlen' type='number' min='8' max='64' value='20' "
+           "style='width:4.5rem;padding:4px'></label>"
+           "<label style='margin:0'><input id='genL' type='checkbox' checked "
+           "style='width:auto'> a-z</label>"
+           "<label style='margin:0'><input id='genU' type='checkbox' checked "
+           "style='width:auto'> A-Z</label>"
+           "<label style='margin:0'><input id='genD' type='checkbox' checked "
+           "style='width:auto'> 0-9</label>"
+           "<label style='margin:0'><input id='genS' type='checkbox' checked "
+           "style='width:auto'> !@#$</label>"
+           "</div>"
+           "<div id='genout' class='user' style='margin-top:6px'></div>"
+           "</div>"
            "<label style='display:block;margin:2px 0 10px'>"
            "<input type='checkbox' style='width:auto' onchange=\""
            "document.getElementById('pw').type=this.checked?'text':'password'\"> show password"
@@ -287,6 +309,21 @@ static void page_form(int idx) {
 
     p += "<p><button type='submit'>Save</button>"
          "&nbsp;<a class='btn grey' href='/" + qs() + "'>Cancel</a></p></form>";
+    // the generator call must carry the session token, since a browser may drop the
+    // cookie (the same reason every link here embeds ?t=)
+    p += F("<script>");
+    p += "var GENURL = '/generate" + qs() + (s_token[0] ? "&" : "?") + "';";
+    p += F("function genPw(){"
+           "var g=function(id){return document.getElementById(id);};"
+           "var q=GENURL+'len='+encodeURIComponent(g('genlen').value||20)"
+           "+'&l='+(g('genL').checked?1:0)+'&u='+(g('genU').checked?1:0)"
+           "+'&d='+(g('genD').checked?1:0)+'&s='+(g('genS').checked?1:0);"
+           "fetch(q,{credentials:'same-origin'}).then(function(r){return r.json();})"
+           ".then(function(j){if(!j.password){alert(j.error||'generator failed');return;}"
+           "var pw=g('pw');pw.value=j.password;pw.type='text';"
+           "g('genout').textContent='generated: '+j.password;})"
+           ".catch(function(e){alert('generator failed: '+e);});"
+           "}</script>");
     p += F("</body></html>");
     s_srv.send(200, "text/html", p);
 }
@@ -378,12 +415,28 @@ static void handle_save(void) {
     bool has_id = s_srv.hasArg("id");
     if (has_id) {
         int idx = s_srv.arg("id").toInt();
+
+        // changing a password keeps the old one in the notes, so a rotation is not a
+        // one-way door: the previous value stays recoverable in the ciphertext
+        char old_pass[VAULT_PASS_LEN] = {0};
+        const vault_entry_t* cur = vault_get(idx);
+        if (cur) {
+            strncpy(old_pass, cur->pass, sizeof(old_pass) - 1);
+            old_pass[sizeof(old_pass) - 1] = '\0';
+        }
+
         vault_entry_t e;
         memset(&e, 0, sizeof(e));
         strncpy(e.name, name.c_str(), sizeof(e.name) - 1);
         strncpy(e.user, user.c_str(), sizeof(e.user) - 1);
         strncpy(e.pass, pass.c_str(), sizeof(e.pass) - 1);
         strncpy(e.note, note.c_str(), sizeof(e.note) - 1);
+
+        if (old_pass[0] && strcmp(old_pass, e.pass) != 0) {
+            vport_append_password_history(e.note, sizeof(e.note), old_pass, 2);
+            Serial.printf("[WEB] password rotated, previous value kept in the note\n");
+        }
+
         vault_update(idx, &e);
     } else {
         vault_add(name.c_str(), user.c_str(), pass.c_str(), note.c_str());
@@ -577,6 +630,63 @@ static void export_json(void) {
     }
     s_srv.sendContent("]\n");
     s_srv.sendContent("");
+}
+
+// JSON string body for a value (escapes backslash, quote and control characters).
+// HTML escaping (esc()) must not be used here: it would turn & or < inside a
+// password into &amp; / &lt; and the field would receive the wrong value.
+static String json_str(const char* in) {
+    String out;
+    for (const char* p = in; p && *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n";  break;
+            case '\r': out += "\\r";  break;
+            case '\t': out += "\\t";  break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    out += buf;
+                } else {
+                    out += (char)c;
+                }
+        }
+    }
+    return out;
+}
+
+// -----------------------------------------------------------------------------
+// Password generator
+//
+// The device generates (esp_fill_random + rejection sampling in vault_port.cpp) so
+// there is one implementation to test; the page just asks for a value.
+// -----------------------------------------------------------------------------
+static void handle_generate(void) {
+    if (!session_ok()) {
+        s_srv.send(401, "application/json", "{\"error\":\"locked\"}");
+        return;
+    }
+
+    int len = s_srv.hasArg("len") ? s_srv.arg("len").toInt() : 20;
+    unsigned classes = 0;
+    if (!s_srv.hasArg("l") || s_srv.arg("l") == "1") classes |= VP_CLASS_LOWER;
+    if (!s_srv.hasArg("u") || s_srv.arg("u") == "1") classes |= VP_CLASS_UPPER;
+    if (!s_srv.hasArg("d") || s_srv.arg("d") == "1") classes |= VP_CLASS_DIGIT;
+    if (!s_srv.hasArg("s") || s_srv.arg("s") == "1") classes |= VP_CLASS_SPECIAL;
+
+    char pw[VP_PASS_MAX + 1];
+    int n = vport_generate_password(pw, sizeof(pw), len, classes, esp_random);
+    if (n < 0) {
+        s_srv.send(400, "application/json", "{\"error\":\"bad length or no character class\"}");
+        return;
+    }
+
+    Serial.printf("[WEB] generated a %d character password (classes 0x%x)\n", n, classes);
+    String body = "{\"password\":\"" + json_str(pw) + "\",\"length\":" + String(n) + "}";
+    s_srv.send(200, "application/json", body);
 }
 
 static void handle_export_csv(void) {
@@ -839,6 +949,8 @@ static void register_routes(void) {
     s_srv.on("/settings/master", HTTP_POST, handle_settings_master);
     s_srv.on("/settings/pin",        HTTP_POST, handle_settings_pin);
     s_srv.on("/settings/pin/remove", HTTP_POST, handle_settings_pin_remove);
+
+    s_srv.on("/generate",    HTTP_GET,  handle_generate);
 
     s_srv.on("/export.csv",  HTTP_GET,  handle_export_csv);
     s_srv.on("/export.json", HTTP_GET,  handle_export_json);

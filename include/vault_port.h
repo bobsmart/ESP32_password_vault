@@ -41,6 +41,34 @@ int vport_recolor_digits(const char* in, const char* rgb, char* out, size_t out_
 // (ASCII folding only: non-ASCII bytes must match exactly). An empty needle matches.
 bool vport_contains_ci(const char* hay, const char* needle);
 
+// ---------------------------------------------------------------------------
+//  Password generator
+//
+//  Character classes are OR-ed together. The rng argument lets the host test feed
+//  a deterministic stream, so bias (modulo without rejection) and class coverage
+//  can be verified instead of assumed.
+// ---------------------------------------------------------------------------
+#define VP_CLASS_LOWER   0x1u
+#define VP_CLASS_UPPER   0x2u
+#define VP_CLASS_DIGIT   0x4u
+#define VP_CLASS_SPECIAL 0x8u
+#define VP_CLASS_ALL     0xFu
+
+#define VP_PASS_MIN  8
+#define VP_PASS_MAX  64
+
+// Fills `out` with `length` characters drawn uniformly from the selected classes,
+// guaranteeing at least one character from every selected class.
+// Returns the number of characters written, or -1 on invalid arguments.
+int vport_generate_password(char* out, size_t out_size, int length, unsigned classes,
+                            uint32_t (*rng)(void));
+
+// Appends "prev: <old>" to a note, keeping at most `max_history` entries and never
+// overflowing: older entries are dropped first, the user's own text is preserved.
+// Does nothing when old_pass is empty or equal to the text already appended.
+void vport_append_password_history(char* note, size_t note_size,
+                                   const char* old_pass, int max_history);
+
 // Does this look like JSON rather than CSV?
 bool vport_looks_like_json(const char* text);
 

@@ -125,6 +125,44 @@ so a password containing it cannot inject a colour command. The web editor shows
 next to the field. The host test feeds the generated markup back through a port of LVGL's own
 `_lv_txt_is_cmd()` state machine to prove the visible text is identical and only digits are blue.
 
+### Password generator and rotation
+
+The new/edit form has a **⟳** button beside the password field. It asks the device for a password
+rather than generating in the browser, so there is one implementation to test:
+
+```
+GET /generate?len=24&l=1&u=1&d=1&s=1   ->   {"password":"Ab3&x!Q","length":7}
+```
+
+| Option | Meaning |
+| :--- | :--- |
+| `len` | 8…64 characters |
+| `l` `u` `d` `s` | lower, upper, digits, special (`1`/`0`, all on by default) |
+
+`vport_generate_password()` (plain C in `vault_port.cpp`) draws from the ESP32 hardware RNG and picks
+with **rejection sampling** — `rng() % n` is biased whenever `n` does not divide 2³², which is the
+classic bug in hand-rolled generators. It guarantees at least one character from every selected class
+and shuffles afterwards so the guaranteed characters are not stuck at the front. The special set
+excludes `"`, `\` and space so a generated password survives CSV, HTML and shell round-trips.
+
+Saving an entry whose **password changed** appends the previous value to the note as
+`prev: <password>` (keeping the last two, separated by ` | `), so a rotation is not a one-way door:
+
+```
+work, main | prev: pass2 | prev: pass3
+```
+
+`VAULT_NOTE_LEN` grew from 48 to 96 for this. When a note is already long, the user's own text is
+trimmed before history is dropped, and a password too long to fit is refused rather than stored
+truncated. Rotation history lives inside the ciphertext like everything else.
+
+Host tests for both:
+
+```bash
+g++ -std=gnu++17 -fsanitize=address,undefined -Iinclude \
+    test/host/vault_gen_test.cpp src/vault_port.cpp -o /tmp/vg && /tmp/vg      # 2632 checks
+```
+
 ### Import / export
 
 `/import` (linked from the vault page and from settings) moves entries in and out of the vault:
