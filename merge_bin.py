@@ -26,8 +26,17 @@ Usage
     python3 merge_bin.py --pad 4MB             # pad the image to a full 4 MB
     python3 merge_bin.py -o dist/cyd.bin -v    # custom output, verbose
 
-Output defaults to `<build>/<env>-merged.bin` and the script prints the exact
+Output defaults to `<build>/firmware_merged.bin` and the script prints the exact
 esptool command for it. Exit codes: 0 ok, 1 failure, 2 usage.
+
+It also works as a PlatformIO extra script:
+
+    [env]
+    extra_scripts = merge_bin.py
+
+In that role it registers a post-action on the firmware binary, so `pio run` emits
+both `firmware.bin` and `firmware_merged.bin` — which is what the GitHub workflow
+uploads. As a plain script it does the same thing on demand.
 """
 
 from __future__ import annotations
@@ -149,7 +158,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--env", help="PlatformIO environment (default: default_envs from platformio.ini)")
     ap.add_argument("--project-dir", default=".", help="project root (default: current directory)")
     ap.add_argument("--build-dir", help="override the build directory (default: <project>/.pio/build/<env>)")
-    ap.add_argument("-o", "--output", help="output file (default: <build>/<env>-merged.bin)")
+    ap.add_argument("-o", "--output", help="output file (default: <build>/firmware_merged.bin)")
     ap.add_argument("--pad", metavar="SIZE", help="pad the image to this size, e.g. 4MB (default: exact size)")
     ap.add_argument("--flash-mode", help="override the flash mode reported in the esptool hint")
     ap.add_argument("--flash-freq", help="override the flash frequency in the esptool hint")
@@ -220,7 +229,7 @@ def main(argv: list[str]) -> int:
             return 1
         end_of = offset + size
 
-    out = args.output or os.path.join(build, f"{env}-merged.bin")
+    out = args.output or os.path.join(build, "firmware_merged.bin")
 
     if args.esptool:
         tool = args.esptool
@@ -314,6 +323,44 @@ def main(argv: list[str]) -> int:
           f"      0x0 {out}")
     return 0
 
+
+# -----------------------------------------------------------------------------
+# PlatformIO extra_scripts integration
+#
+#   [env]
+#   extra_scripts = merge_bin.py
+#
+# SCons executes this file with Import() available; run it from a shell and that
+# name does not exist. Registering a post-action here means `pio run` always leaves
+# a merged image next to firmware.bin, which is what CI uploads.
+# -----------------------------------------------------------------------------
+_IN_SCONS = False
+try:
+    Import("env")               # noqa: F821  (provided by SCons)
+    _IN_SCONS = True
+except Exception:
+    _IN_SCONS = False
+
+if _IN_SCONS:
+    # SCons does not define __file__ for extra scripts, so fall back to the copy in
+    # the project root (which is where [env] extra_scripts points anyway)
+    _SCRIPT = globals().get("__file__", "")
+
+    def _merge_after_build(source, target, env):        # noqa: ARG001, F811
+        try:
+            project = env.subst("$PROJECT_DIR")         # noqa: F821
+            script = _SCRIPT or os.path.join(project, "merge_bin.py")
+            cmd = [sys.executable, script,
+                   "--project-dir", project,
+                   "--env", env.subst("$PIOENV")]       # noqa: F821
+            print("merge_bin: building the merged image")
+            if subprocess.call(cmd) != 0:
+                print("merge_bin: FAILED - the firmware itself built fine")
+        except Exception as exc:                        # never fail the build
+            print(f"merge_bin: skipped ({exc})")
+
+    env.AddPostAction("$BUILD_DIR/${PROGNAME}.bin", _merge_after_build)   # noqa: F821
+    print("merge_bin: registered a post-build merge step")
 
 if __name__ == "__main__":
     try:
