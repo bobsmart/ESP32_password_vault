@@ -222,9 +222,14 @@ flash it with:
 ```
 
 It also runs as a **PlatformIO extra script** (`extra_scripts = merge_bin.py` in `[env]`): a
-post-build action merges automatically, so `pio run` leaves `.pio/build/<env>/firmware_merged.bin`
-next to `firmware.bin`, and `.github/workflows/build.yml` builds and uploads that file on every tag
-(`v*`) — a firmware release with the merged image attached.
+post-build action merges automatically, so `pio run` leaves a merged image next to `firmware.bin`,
+and `.github/workflows/build.yml` builds and uploads that file on every tag (`v*`) — a firmware
+release with the merged image attached.
+
+The file name is **not** hardcoded in the script: `[env] custom_merge_output`
+(here `esp32-vault-cyd.bin`) is read by both the hook and the CLI, so the name the workflow uploads
+and the name the build writes cannot drift apart. Remove the option and it falls back to
+`firmware_merged.bin`.
 
 It reads the offsets from the **built `partitions.bin`**, not from constants, so the app offset
 follows the partition table (and an app that no longer fits its partition is an error, not a brick).
