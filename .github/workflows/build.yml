@@ -41,12 +41,12 @@ jobs:
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: cyd-firmware-merged
-          path: .pio/build/cyd2usb/firmware_merged.bin
+          name: cyd-vault-firmware-merged
+          path: .pio/build/cyd2usb/esp32-vault-cyd.bin
 
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: .pio/build/cyd2usb/firmware_merged.bin
+          files: .pio/build/cyd2usb/esp32-vault-cyd.bin
           generate_release_notes: true
