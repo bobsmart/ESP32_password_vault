@@ -26,10 +26,11 @@ Usage
     python3 merge_bin.py --pad 4MB             # pad the image to a full 4 MB
     python3 merge_bin.py -o dist/cyd.bin -v    # custom output, verbose
 
-Output defaults to `<build>/<custom_merge_output>` (`[env]` in platformio.ini, which
-this repo sets to `esp32-vault-cyd.bin` because that is what the release workflow
-uploads; it falls back to `firmware_merged.bin`). The script prints the exact esptool
-command for the file it wrote. Exit codes: 0 ok, 1 failure, 2 usage.
+Output defaults to `<build>/<custom_merge_output>` from the environment's `platformio.ini`
+section - one binary per target platform, e.g. `esp32-vault-cyd.bin`. When the option is
+absent it falls back to `esp32-vault-<env>.bin`, so a newly added board is named sensibly
+before anyone configures it. The script prints the exact esptool command for the file it
+wrote. Exit codes: 0 ok, 1 failure, 2 usage.
 
 It also works as a PlatformIO extra script:
 
@@ -236,7 +237,8 @@ def main(argv: list[str]) -> int:
     # the workflow uploads this name, so it lives in platformio.ini ([env]
     # custom_merge_output) rather than being hardcoded in two repositories' worth
     # of files that drift apart
-    out_name = settings.get("custom_merge_output") or "firmware_merged.bin"
+    # per-platform naming: [env:<name>] custom_merge_output, else esp32-vault-<env>.bin
+    out_name = settings.get("custom_merge_output") or f"esp32-vault-{env}.bin"
     out = args.output or os.path.join(build, out_name)
 
     if args.esptool:
