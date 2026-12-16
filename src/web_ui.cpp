@@ -91,6 +91,22 @@ static String esc(const String& in) {
     return out;
 }
 
+// A browser form makes no requests while you type, so the 120 s vault auto-lock used
+// to close the vault underneath an open editor: the POST that followed failed the
+// session check, the change was dropped and the login page appeared. Pages that have a
+// session now ping every 25 s - but only while the tab is visible, so switching away
+// (or closing it) lets the auto-lock do its job.
+static String keepalive(void) {
+    if (!s_token[0]) return String();
+    String s = "<script>(function(){var u='/ping";
+    s += qs();
+    s += "';setInterval(function(){"
+         "if(document.visibilityState==='visible')"
+         "fetch(u,{credentials:'same-origin',cache:'no-store'});"
+         "},25000);})();</script>";
+    return s;
+}
+
 static String head(const String& title) {
     String h;
     h += F("<!doctype html><html><head><meta charset='utf-8'>"
@@ -127,7 +143,9 @@ static String head(const String& title) {
            ".msg.ok{border-left:4px solid #66dd88}"
            ".msg.err{border-left:4px solid #ff5555}"
            "label{color:#8888aa;font-size:.85rem}"
-           "</style></head><body>");
+           "</style>");
+    h += keepalive();
+    h += F("</head><body>");
     return h;
 }
 
@@ -175,7 +193,13 @@ static void page_unlock(const char* error) {
     p += nav(false);
     p += exists ? F("<h1>Unlock the vault</h1>") : F("<h1>Create the vault</h1>");
 
-    if (error && error[0]) p += "<div class='msg err'>" + esc(error) + "</div>";
+    if (error && error[0]) {
+        p += "<div class='msg err'>" + esc(error) + "</div>";
+    } else if (s_srv.hasArg("expired")) {
+        // reached when a form was posted after the vault had locked itself
+        p += F("<div class='msg err'>The vault locked while you were away, so that change "
+               "was not saved. Unlock and try again.</div>");
+    }
 
     if (!vault_storage_ok()) {
         p += F("<div class='msg err'>No SD card detected. Insert a FAT32 card and reboot.</div>"
@@ -375,6 +399,15 @@ static void handle_create(void) {
     redirect(target.c_str());
 }
 
+// Counts as activity for the session and the vault; see keepalive().
+static void handle_ping(void) {
+    if (!session_ok()) {
+        s_srv.send(401, "text/plain", "");
+        return;
+    }
+    s_srv.send(204, "text/plain", "");
+}
+
 static void handle_lock(void) {
     vault_lock();
     session_stop();
@@ -384,7 +417,7 @@ static void handle_lock(void) {
 // (redirect targets elsewhere keep the current session token)
 
 static void handle_new(void) {
-    if (!session_ok()) { redirect("/"); return; }
+    if (!session_ok()) { redirect("/?expired=1"); return; }
     page_form(-1);
 }
 
@@ -392,7 +425,7 @@ static void handle_edit(void) {
     bool ok = session_ok();
     Serial.printf("[WEB] GET /edit?id=%s session=%s\n",
                   s_srv.arg("id").c_str(), ok ? "ok" : "none");
-    if (!ok) { redirect("/"); return; }
+    if (!ok) { redirect("/?expired=1"); return; }
     int idx = s_srv.arg("id").toInt();
     if (!vault_get(idx)) { redirect("/"); return; }
     page_form(idx);
@@ -402,7 +435,7 @@ static void handle_save(void) {
     bool ok = session_ok();
     Serial.printf("[WEB] POST /save session=%s id=%s name='%s'\n",
                   ok ? "ok" : "none", s_srv.arg("id").c_str(), s_srv.arg("name").c_str());
-    if (!ok) { redirect("/"); return; }
+    if (!ok) { redirect("/?expired=1"); return; }
 
     String name = s_srv.arg("name");
     String user = s_srv.arg("user");
@@ -446,7 +479,7 @@ static void handle_save(void) {
 }
 
 static void handle_delete(void) {
-    if (!session_ok()) { redirect("/"); return; }
+    if (!session_ok()) { redirect("/?expired=1"); return; }
     int idx = s_srv.arg("id").toInt();
     vault_remove(idx);
     redirect("/");
@@ -515,12 +548,12 @@ static void page_settings(const char* msg, bool ok) {
 }
 
 static void handle_settings(void) {
-    if (!session_ok()) { redirect("/"); return; }
+    if (!session_ok()) { redirect("/?expired=1"); return; }
     page_settings(NULL, true);
 }
 
 static void handle_settings_master(void) {
-    if (!session_ok()) { redirect("/"); return; }
+    if (!session_ok()) { redirect("/?expired=1"); return; }
 
     String p1 = s_srv.arg("pass");
     String p2 = s_srv.arg("pass2");
@@ -543,7 +576,7 @@ static void handle_settings_master(void) {
 }
 
 static void handle_settings_pin(void) {
-    if (!session_ok()) { redirect("/"); return; }
+    if (!session_ok()) { redirect("/?expired=1"); return; }
 
     String pin = s_srv.arg("pin");
     String pin2 = s_srv.arg("pin2");
@@ -572,7 +605,7 @@ static void handle_settings_pin(void) {
 }
 
 static void handle_settings_pin_remove(void) {
-    if (!session_ok()) { redirect("/"); return; }
+    if (!session_ok()) { redirect("/?expired=1"); return; }
     Serial.println("[WEB] POST /settings/pin/remove");
     if (!vault_pin_clear()) {
         page_settings("Could not remove the PIN file", false);
@@ -690,12 +723,12 @@ static void handle_generate(void) {
 }
 
 static void handle_export_csv(void) {
-    if (!session_ok()) { redirect("/"); return; }
+    if (!session_ok()) { redirect("/?expired=1"); return; }
     export_csv();
 }
 
 static void handle_export_json(void) {
-    if (!session_ok()) { redirect("/"); return; }
+    if (!session_ok()) { redirect("/?expired=1"); return; }
     export_json();
 }
 
@@ -733,12 +766,12 @@ static String import_form(void) {
 }
 
 static void handle_import_page(void) {
-    if (!session_ok()) { redirect("/"); return; }
+    if (!session_ok()) { redirect("/?expired=1"); return; }
     s_srv.send(200, "text/html", import_form());
 }
 
 static void handle_import_post(void) {
-    if (!session_ok()) { redirect("/"); return; }
+    if (!session_ok()) { redirect("/?expired=1"); return; }
 
     String text = s_srv.arg("data");
     if (!text.length()) text = s_srv.arg("plain");     // raw POST from curl & co
@@ -939,6 +972,7 @@ static void register_routes(void) {
     s_srv.on("/",        HTTP_GET,  handle_root);
     s_srv.on("/unlock",  HTTP_POST, handle_unlock);
     s_srv.on("/create",  HTTP_POST, handle_create);
+    s_srv.on("/ping",    HTTP_GET,  handle_ping);
     s_srv.on("/lock",    HTTP_GET,  handle_lock);
     s_srv.on("/new",     HTTP_GET,  handle_new);
     s_srv.on("/edit",    HTTP_GET,  handle_edit);

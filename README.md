@@ -195,6 +195,13 @@ session is a random 64-bit token in an `HttpOnly` cookie, expiring after 10 minu
 Browser requests count as activity, so the 120 s auto-lock does not close the vault under you
 while you are editing.
 
+Typing into a form makes **no** requests, so a page with a session also pings `/ping` every 25 s —
+purely while the tab is visible. Before that existed, spending two minutes in the new/edit form let
+the vault auto-lock underneath you: the save then failed the session check, the change was silently
+dropped and the login page appeared. Hiding or closing the tab stops the ping, so the auto-lock still
+does its job when you walk away. If a form is submitted after the vault has locked anyway, the unlock
+page now says so instead of silently discarding the edit.
+
 > **Transport warning:** the page is plain HTTP. On a shared network the master password crosses
 > the air unencrypted — use the access-point mode or the touchscreen for that. This is a LAN
 > appliance, not an internet service; do not port-forward it.
